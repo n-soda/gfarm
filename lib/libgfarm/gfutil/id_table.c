@@ -567,7 +567,7 @@ gfarm_id_table_make_data_room_force(struct gfarm_id_table *idtab)
 	data = malloc(ALIGN_CEIL(sizeof(struct gfarm_id_data_chunk)) +
 	    idtab->idx_realloc_delta * idtab->entry_size);
 	if (data == NULL) {
-		gflog_error(GFARM_MSG_1002408,
+		gflog_error(GFARM_MSG_UNFIXED,
 		    "gfarm_id_table_make_data_room: no memory for %d * %d",
 		    idtab->idx_realloc_delta, (int)idtab->entry_size);
 		return (0);
