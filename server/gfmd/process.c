@@ -263,7 +263,7 @@ process_add_ref(struct process *process)
 }
 
 static gfarm_error_t process_close_or_abort_file(struct process *,
-	struct peer *, int, int, int, int, char **, const char *);
+	struct peer *, int, int, int, int, int, char **, const char *);
 
 /*
  * NOTE:
@@ -274,7 +274,7 @@ static int
 process_del_ref(struct process *process, struct peer *peer, int from_client)
 {
 	gfarm_error_t e;
-	int fd, in_slave = peer == NULL;
+	int fd, keep_opened = 0, in_slave = peer == NULL;
 	gfarm_mode_t mode;
 	struct file_opening *fo;
 	struct process_link *pl, *pln;
@@ -284,10 +284,12 @@ process_del_ref(struct process *process, struct peer *peer, int from_client)
 	for (fd = 0; fd < process->nfiles; fd++) {
 		fo = process->filetab[fd];
 		if (fo != NULL) {
+gflog_info(GFARM_MSG_UNFIXED, "fd=%d, peer=%p", fd, peer);
 			mode = inode_get_mode(fo->inode);
 			process_close_or_abort_file(
-			    process, peer, from_client, fd, 1, in_slave, NULL,
-			    diag);
+			    process, peer, from_client, fd, 1, in_slave, 0,
+			    NULL, diag);
+gflog_info(GFARM_MSG_UNFIXED, "pid=%lld fd=%d fo=%p", (long long)process->pid, fd, process->filetab[fd]);
 		}
 	}
 
@@ -296,12 +298,13 @@ process_del_ref(struct process *process, struct peer *peer, int from_client)
 
 	/* sanity check: process terminated, make sure all files are closed */
 	for (fd = 0; fd < process->nfiles; fd++) {
+gflog_info(GFARM_MSG_UNFIXED, "pid=%lld, fd=%d, peer=%p", (long long)process->pid, fd, peer);
 		fo = process->filetab[fd];
 		if (fo != NULL) {
 			mode = inode_get_mode(fo->inode);
-			/* sanity check: this shouldn't happen */
-			gflog_warning(GFARM_MSG_1004466,
-			    "%s: minor internal error "
+			/* sanity check: this happen if keep_opened */
+			gflog_info(GFARM_MSG_1004466,
+			    "%s: process terminated, but fd is kept opened "
 			    "pid:%lld fd:%d inode:%llu:%llu (mode:0%o) "
 			    "remains opened, closed by %s@%s, spool is %s, "
 			    "NOTE: GFM_PROTO_REVOKE_GFSD_ACCESS is%s called",
@@ -316,8 +319,12 @@ process_del_ref(struct process *process, struct peer *peer, int from_client)
 			    peer_get_hostname(fo->u.f.spool_opener),
 			    (fo->flag & GFARM_FILE_GFSD_ACCESS_REVOKED) != 0 ?
 			    "" : " not");
+#if 1 /* for keep_opened */
+			keep_opened = 1;
+#else
 			inode_close_read(fo, NULL, in_slave, NULL, diag);
 			file_opening_free(fo, mode);
+#endif
 		}
 	}
 	free(process->filetab);
@@ -333,7 +340,8 @@ process_del_ref(struct process *process, struct peer *peer, int from_client)
 	process->siblings.next->prev = process->siblings.prev;
 	process->siblings.prev->next = process->siblings.next;
 
-	if ((process->flags & PROCESS_PROPAGATED) != 0 &&
+	if (!in_slave && !keep_opened &&
+	    (process->flags & PROCESS_PROPAGATED) != 0 &&
 	    (e = db_process_free(process->pid)) != GFARM_ERR_NO_ERROR)
 		gflog_error(GFARM_MSG_UNFIXED, "db_process_free(%lld): %s",
 		    (long long)process->pid, gfarm_error_string(e));
@@ -911,6 +919,9 @@ process_new_generation_by_fd_abort(struct process *process, struct peer *peer,
 	struct file_opening *fo;
 	gfarm_error_t e = process_get_file_opening(process, peer, fd,
 	    &fo, diag);
+	gfarm_ino_t inum;
+	gfarm_uint64_t igen;
+	gfarm_off_t isz;
 
 	if (e != GFARM_ERR_NO_ERROR) {
 		gflog_error(GFARM_MSG_1005485,
@@ -922,6 +933,11 @@ process_new_generation_by_fd_abort(struct process *process, struct peer *peer,
 		return;
 	}
 
+	/* process_new_generation_done() frees `fo' */
+	inum = inode_get_number(fo->inode);
+	igen = inode_get_gen(fo->inode);
+	isz = inode_get_size(fo->inode);
+
 	e = process_new_generation_done(process, peer, fd,
 	    INODE_CLOSE_V2_4, reason, 0, NULL, NULL, diag);
 
@@ -930,9 +946,8 @@ process_new_generation_by_fd_abort(struct process *process, struct peer *peer,
 	    "during GFM_PROTO_CLOSE_WRITE: "
 	    "inode %lld:%lld may be lost. (size:%lld): %s",
 	    diag, peer_get_hostname(peer), gfarm_error_string(reason),
-	    (long long)inode_get_number(fo->inode),
-	    (long long)inode_get_gen(fo->inode),
-	    (long long)inode_get_size(fo->inode), gfarm_error_string(e));
+	    (long long)inum, (long long)igen, (long long)isz,
+	    gfarm_error_string(e));
 }
 
 struct process_find_fd_by_gfsd_and_inode_closure {
@@ -1036,7 +1051,7 @@ process_new_generation_by_cookie_finish(struct inode *inode,
 			} else {
 				process_close_or_abort_file(
 				    closure.target_process, peer, 0,
-				    closure.target_fd, 1, 0, NULL, diag);
+				    closure.target_fd, 1, 0, 0, NULL, diag);
 			}
 		} else if (closure.n_found > 1) {
 			gflog_warning(GFARM_MSG_UNFIXED,
@@ -1232,20 +1247,27 @@ process_reopen_file(struct process *process,
 		gflog_debug(GFARM_MSG_1001627,
 			"process_get_file_opening() failed: %s",
 			gfarm_error_string(e));
+gflog_info(GFARM_MSG_1001627, "process_get_file_opening() failed: %s", gfarm_error_string(e));
 		return (e);
 	}
 	if (!inode_is_file(fo->inode)) { /* i.e. is a directory */
 		gflog_debug(GFARM_MSG_1001628,
 			"inode is not file");
+gflog_info(GFARM_MSG_1001628, "inode is not file");
 		return (GFARM_ERR_OPERATION_NOT_PERMITTED);
 	}
 
 	if (spool_host == NULL) { /* i.e. from_client */
-		if (fo->opener != NULL || fo->opener != peer) {
+		if (fo->opener != NULL && fo->opener != peer) {
 			/* already REOPENed */
-			gflog_debug(GFARM_MSG_UNFIXED,
-				"pid %lld, descriptor %d already reopened",
-			(long long)process->pid, fd);
+/*XXX debug->info*/
+			gflog_info(GFARM_MSG_UNFIXED,
+			    "pid %lld, descriptor %d: "
+                            "opener:%p (%s), peer:%p (%s): already reopened",
+			    (long long)process->pid, fd,
+			    fo->opener, peer_get_hostname(fo->opener),
+			    peer, peer == NULL ? "(null)" :
+			    peer_get_hostname(peer));
 			return (GFARM_ERR_OPERATION_NOT_PERMITTED);
 		}
 		fo->opener = peer;
@@ -1264,6 +1286,8 @@ process_reopen_file(struct process *process,
 		/* already REOPENed */
 		gflog_debug(GFARM_MSG_1001629,
 			"file already reopened");
+gflog_info(GFARM_MSG_1001629, "file already reopened");
+
 		return (GFARM_ERR_OPERATION_NOT_PERMITTED);
 	}
 	if (inode_new_generation_is_pending(fo->inode)) {
@@ -1272,6 +1296,8 @@ process_reopen_file(struct process *process,
 		    "process_reopen_file: new_generation pending %lld:%lld",
 		    (long long)inode_get_number(fo->inode),
 		    (long long)inode_get_gen(fo->inode));
+gflog_info(GFARM_MSG_1002240, "process_reopen_file: new_generation pending %lld:%lld", (long long)inode_get_number(fo->inode), (long long)inode_get_gen(fo->inode));
+
 		return (GFARM_ERR_RESOURCE_TEMPORARILY_UNAVAILABLE);
 	}
 	no_replica = inode_has_no_replica(fo->inode);
@@ -1372,6 +1398,8 @@ process_peer_is_the_spool_opener(struct process *process,
 		    peer_get_hostname(fo->u.f.spool_opener),
 		    (fo->flag & GFARM_FILE_GFSD_ACCESS_REVOKED) != 0 ?
 		    "" : " not");
+		if (fo->u.f.spool_opener == NULL) /* failover? maybe */
+			return (1);
 		return (0);
 	}
 	return (1);
@@ -1399,7 +1427,7 @@ process_getgen(struct process *process, struct peer *peer, int fd,
 static gfarm_error_t
 process_close_or_abort_file(struct process *process,
 	struct peer *peer, int from_client, int fd, int aborted, int in_slave,
-	char **trace_logp, const char *diag)
+	int force_close, char **trace_logp, const char *diag)
 {
 	struct file_opening *fo;
 	gfarm_mode_t mode;
@@ -1416,14 +1444,34 @@ process_close_or_abort_file(struct process *process,
 	mode = inode_get_mode(fo->inode);
 
 	if (!from_client) {
+		int keep_opened = 0;
+
 		if (peer != NULL &&
 		    !process_peer_is_the_spool_opener(process, peer, fd, fo,
 		    mode, diag))
+{
+gflog_info(GFARM_MSG_UNFIXED, "gfsd on %s@%s NOT keep_opened (pid:%lld fd:%d). inode %llu:%llu: operation not permitted",
+peer == NULL ? "<not-opened>" : peer_get_username(peer), peer == NULL ? "<not-opened>" :
+peer_get_hostname(peer),
+(long long)process->pid, (int)fd,
+(long long)inode_get_number(fo->inode),
+(long long)inode_get_gen(fo->inode));
 			return (GFARM_ERR_OPERATION_NOT_PERMITTED);
+}
+gflog_info(GFARM_MSG_UNFIXED, "gfsd on %s@%s check keep_opened (pid:%lld fd:%d). inode %llu:%llu: W_OK:%d new_gen_pending:%d, aborted:%d",
+peer == NULL ? "<not-opened>" : peer_get_username(peer), peer == NULL ? "<not-opened>" :
+peer_get_hostname(peer),
+(long long)process->pid, (int)fd,
+(long long)inode_get_number(fo->inode),
+(long long)inode_get_gen(fo->inode),
+(accmode_to_op(fo->flag) & GFS_W_OK) != 0,
+peer != NULL && peer_get_pending_new_generation_by_fd(peer),
+aborted
+);
 
 		/* i.e. REOPENed file, and I am a gfsd. */
 		if ((accmode_to_op(fo->flag) & GFS_W_OK) != 0) {
-			if (aborted) {
+			if (aborted && !force_close) {
 				gflog_warning(GFARM_MSG_1004354,
 				    "gfsd on %s@%s exited"
 				    " without closing write-opened file"
@@ -1442,7 +1490,15 @@ process_close_or_abort_file(struct process *process,
 			    == fd) {
 				peer_unset_pending_new_generation_by_fd(peer,
 				    GFARM_ERR_NO_SUCH_PROCESS);
+			} else if (aborted && !force_close) {
+				/* XXX FIXME needs re-check */
+				keep_opened = 1;
 			} else {
+				/*
+				 * XXX FIXME
+				 * need to confirm that all callers specify
+				 * abort == 0
+				 */
 				inode_del_ref_spool_writers(fo->inode);
 
 				/* the following must be NOP in slave */
@@ -1454,6 +1510,22 @@ process_close_or_abort_file(struct process *process,
 				}
 			}
 		}
+		if (keep_opened)
+{
+gflog_info(GFARM_MSG_UNFIXED, "gfsd on %s@%s keep_opened (pid:%lld fd:%d). inode %llu:%llu",
+peer == NULL ? "<not-opened>" : peer_get_username(peer), peer == NULL ? "<not-opened>" :
+peer_get_hostname(peer),
+(long long)process->pid, (int)fd,
+(long long)inode_get_number(fo->inode),
+(long long)inode_get_gen(fo->inode));
+			return (GFARM_ERR_NO_ERROR);
+}
+gflog_info(GFARM_MSG_UNFIXED, "gfsd on %s@%s NOT keep_opened (pid:%lld fd:%d). inode %llu:%llu",
+peer == NULL ? "<not-opened>" : peer_get_username(peer), peer == NULL ? "<not-opened>" :
+peer_get_hostname(peer),
+(long long)process->pid, (int)fd,
+(long long)inode_get_number(fo->inode),
+(long long)inode_get_gen(fo->inode));
 		if (fo->opener != NULL) {
 			/*
 			 * a gfsd is closing a REOPENed file,
@@ -1463,7 +1535,6 @@ process_close_or_abort_file(struct process *process,
 			fo->u.f.spool_host = NULL;
 			return (GFARM_ERR_NO_ERROR);
 		}
-
 	} else if (peer != NULL && fo->opener != NULL && fo->opener != peer) {
 		gflog_info(GFARM_MSG_UNFIXED,
 		    "close: client peer %s does not match, %s expected",
@@ -1520,7 +1591,7 @@ process_close_file(struct process *process, struct peer *peer, int fd,
 	char **trace_logp, const char *diag)
 {
 	return (process_close_or_abort_file(process,
-	    peer, peer_get_host(peer) == NULL, fd, 0, 0, trace_logp, diag));
+	    peer, peer_get_host(peer) == NULL, fd, 0, 0, 0, trace_logp, diag));
 }
 
 gfarm_error_t
@@ -1602,7 +1673,10 @@ process_close_file_write(struct process *process, struct peer *peer, int fd,
 	mode = inode_get_mode(fo->inode);
 	if (!process_peer_is_the_spool_opener(process, peer, fd, fo,
 	    mode, diag))
+{
+gflog_info(GFARM_MSG_UNFIXED, "process_peer_is_the_spool_opener failed pid=%lld fd=%d", (long long)process->pid, fd);
 		return (GFARM_ERR_OPERATION_NOT_PERMITTED);
+}
 
 	if ((accmode_to_op(fo->flag) & GFS_W_OK) == 0) {
 		gflog_debug(GFARM_MSG_1001643,
@@ -1789,7 +1863,7 @@ process_spool_closed_in_slave(gfarm_pid_t pid, int fd)
 		return (GFARM_ERR_NO_SUCH_PROCESS);
 	}
 	return (process_close_or_abort_file(
-	    process, NULL, 0, fd, 0, 1, NULL, diag));
+	    process, NULL, 0, fd, 0, 1, 0, NULL, diag));
 }
 
 gfarm_error_t
@@ -2347,7 +2421,9 @@ gfm_server_process_free(struct peer *peer, int from_client, int skip)
 			"peer_get_process() failed");
 		e = GFARM_ERR_NO_SUCH_PROCESS;
 	} else {
-		if (db_begin(diag) == GFARM_ERR_NO_ERROR)
+		/* db_begin() must not be called in read_only mode */
+		if (!gfarm_read_only_mode() &&
+		    db_begin(diag) == GFARM_ERR_NO_ERROR)
 			transaction = 1;
 		/*
 		 * the following internally calls inode_close*() and
@@ -2743,7 +2819,7 @@ process_fd_remove_one(struct process *target_process, int fd,
 	if (fo->u.f.spool_opener != NULL) /* gfsd still connected */
 		return (0);
 	
-	if (process_close_or_abort_file(target_process, NULL, 0, fd, 1, 0, 
+	if (process_close_or_abort_file(target_process, NULL, 0, fd, 1, 0, 1,
 	    NULL, "GFM_PROTO_PROCESS_FD_REMOVE") != GFARM_ERR_NO_ERROR)
 		return (0);
 

@@ -1,7 +1,7 @@
 # Part 1 data definition
 %define pkg	gfarm
 %if %{undefined ver}
-%define ver	2.8.8
+%define ver	2.8.12
 %endif
 %if %{undefined rel}
 %define rel	1
@@ -58,21 +58,18 @@ Name: %{package_name}
 Version: %pkgver
 Release: %{rel}%{?dist}
 Source: %{pkg}-%{ver}.tar.gz
-#Patch: %{pkg}.patch
-#%Patch0: gfarm-1.2-patch1.diff
-#%Patch1: gfarm-1.2-patch2.diff
-#%Patch2: gfarm-1.2-patch3.diff
-#%Patch3: gfarm-1.2-patch4.diff
-Group: Applications/File
+#Patch: %%{pkg}.patch
+#%%Patch0: gfarm-1.2-patch1.diff
+#%%Patch1: gfarm-1.2-patch2.diff
+#%%Patch2: gfarm-1.2-patch3.diff
+#%%Patch3: gfarm-1.2-patch4.diff
 License: BSD
 Vendor: National Institute of Advanced Industrial Science and Technology (AIST) and Osamu Tatebe
 URL: https://github.com/oss-tsukuba/gfarm
 Packager: Osamu Tatebe <tatebe@cs.tsukuba.ac.jp>
-BuildRoot: %{_tmppath}/%{name}-%{version}-buildroot
 
 %package doc
 Summary: Document for Gfarm file system
-Group: Documentation
 # always provide "gfarm-doc" as a virtual package.
 %if "%{pkg_suffix}" != ""
 Provides: %{pkg}-doc = %{pkgver}-%{rel}
@@ -80,16 +77,20 @@ Provides: %{pkg}-doc = %{pkgver}-%{rel}
 
 %package libs
 Summary: Runtime libraries for Gfarm file system
-Group: System Environment/Libraries
 # always provide "gfarm-libs" as a virtual package.
 %if "%{pkg_suffix}" != ""
 Provides: %{pkg}-libs = %{pkgver}-%{rel}
 %endif
+%if 0%{?fedora} >= 40
+BuildRequires: openssl-devel, postgresql-private-devel, postgresql-server-devel
+%else
 BuildRequires: openssl-devel, postgresql-devel
+%endif
+# for SASL authentication, otherwise it is silently disabled
+BuildRequires: cyrus-sasl-devel
 
 %package client
 Summary: Clients for Gfarm file system
-Group: Applications/File
 # always provide "gfarm-client" as a virtual package.
 %if "%{pkg_suffix}" != ""
 Provides: %{pkg}-client = %{pkgver}-%{rel}
@@ -98,7 +99,6 @@ Requires: %{package_name}-libs = %{pkgver}
 
 %package fsnode
 Summary: File system daemon for Gfarm file system
-Group: System Environment/Daemons
 # always provide "gfarm-fsnode" as a virtual package.
 %if "%{pkg_suffix}" != ""
 Provides: %{pkg}-fsnode = %{pkgver}-%{rel}
@@ -107,7 +107,6 @@ Requires: %{package_name}-libs = %{pkgver}, %{package_name}-client = %{pkgver}
 
 %package server
 Summary: Metadata server for Gfarm file system
-Group: System Environment/Daemons
 # always provide "gfarm-server" as a virtual package.
 %if "%{pkg_suffix}" != ""
 Provides: %{pkg}-server = %{pkgver}-%{rel}
@@ -116,7 +115,6 @@ Requires: %{package_name}-libs = %{pkgver}
 
 %package ganglia
 Summary: Gfarm performance monitoring plugin for Ganglia
-Group: System Environment/Libraries
 # always provide "gfarm-ganglia" as a virtual package.
 %if "%{pkg_suffix}" != ""
 Provides: %{pkg}-ganglia = %{pkgver}-%{rel}
@@ -124,7 +122,6 @@ Provides: %{pkg}-ganglia = %{pkgver}-%{rel}
 
 %package devel
 Summary: Development header files and libraries for Gfarm file system
-Group: Development/Libraries
 %if "%{pkg_suffix}" != ""
 Provides: %{pkg}-devel = %{pkgver}-%{rel}
 %endif
@@ -245,15 +242,12 @@ Development header files and libraries for Gfarm file system
 
 # Part 2 script
 %prep
-rm -rf ${RPM_BUILD_ROOT}
-mkdir -p $RPM_BUILD_ROOT
-
 %setup -n %{pkg}-%{ver}
-#%patch -p1
-#%patch0 -p1
-#%patch1 -p1
-#%patch2 -p1
-#%patch3 -p1
+#%%patch -p1
+#%%patch0 -p1
+#%%patch1 -p1
+#%%patch2 -p1
+#%%patch3 -p1
 
 %build
 ./configure --prefix=%{prefix} \
@@ -268,33 +262,37 @@ sed -i 's|^hardcode_libdir_flag_spec=.*|hardcode_libdir_flag_spec=""|g' libtool
 sed -i 's|^runpath_var=LD_RUN_PATH|runpath_var=DIE_RPATH_DIE|g' libtool
 fi
 
-make -j $(nproc)
+make %{?_smp_mflags}
 
 %install
+# libtool --no-warn: libtool warns that libgfarm.la etc. "has not been
+# installed" in the library directory for every program, because it
+# checks the directory without DESTDIR
 make DESTDIR=${RPM_BUILD_ROOT} \
+	LIBTOOL='$(SHELL) $(top_builddir)/libtool --no-warn' \
 	default_docdir=%{doc_prefix} \
 	default_mandir=%{man_prefix} install
+# libtool archives are not needed at runtime or for development and are
+# removed by redhat-rpm-config on newer RHEL derivatives.
+find %{buildroot} -name '*.la' -delete
 %if %{gfarm_v2_not_yet}
 mkdir -p ${RPM_BUILD_ROOT}%{profile_prefix}
 cp -p package/redhat/gfarm.{csh,sh} ${RPM_BUILD_ROOT}%{profile_prefix}
 chmod +x ${RPM_BUILD_ROOT}%{profile_prefix}/*
 %endif
 
-%clean
-rm -rf ${RPM_BUILD_ROOT}
-
 %post libs -p /sbin/ldconfig
 
 %postun libs -p /sbin/ldconfig
 
 %post fsnode
-if [ ! -f /etc/gfarm2.conf ]; then
-	echo "copy /etc/gfarm2.conf from a metadata server and"
+if [ ! -f %{sysconfdir}/gfarm2.conf ]; then
+	echo "copy %{sysconfdir}/gfarm2.conf from a metadata server and"
 	echo run %{prefix}/bin/config-gfsd
 fi
 
 %post server
-if [ ! -f /etc/gfmd.conf ]; then
+if [ ! -f %{sysconfdir}/gfmd.conf ]; then
 	echo run %{prefix}/bin/config-gfarm to configure Gfarm file system
 fi
 
@@ -306,6 +304,14 @@ fi
 %preun fsnode
 if [ "$1" = 0 ]
 then
+	# gfsd.service, or gfsd-IP_ADDRESS.service created by config-gfsd -l
+	if [ -d /run/systemd/system ]; then
+		units=`systemctl list-unit-files --no-legend 'gfsd*.service' 2>/dev/null | awk '{ print $1 }'`
+		if [ -n "$units" ]; then
+			systemctl stop $units > /dev/null 2>&1 || :
+			systemctl --no-reload disable $units > /dev/null 2>&1 || :
+		fi
+	fi
 	# XXX This doesn't deal with /etc/init.d/gfsd-IP_ADDRESS.
 	if [ -f /etc/init.d/gfsd ]; then
 		/sbin/service gfsd stop > /dev/null 2>&1 || :
@@ -317,11 +323,20 @@ fi
 useradd -c "Gfarm gfsd" _gfarmfs >/dev/null 2>&1 || :
 
 %pre server
+useradd -c "Gfarm gfmd" _gfarmmd >/dev/null 2>&1 || :
 useradd -c "Gfarm gfsd" _gfarmfs >/dev/null 2>&1 || :
 
 %preun server
 if [ "$1" = 0 ]
 then
+	if [ -d /run/systemd/system ]; then
+		# one by one, since systemctl fails if any unit does not exist
+		for unit in gfmd gfmd-slave gfarm-slapd gfarm-pgsql; do
+			systemctl stop $unit.service > /dev/null 2>&1 || :
+			systemctl --no-reload disable $unit.service \
+				> /dev/null 2>&1 || :
+		done
+	fi
 	if [ -f /etc/init.d/gfmd ]; then
 		/sbin/service gfmd stop > /dev/null 2>&1 || :
 		/sbin/chkconfig --del gfmd > /dev/null 2>&1 || :
@@ -339,6 +354,11 @@ fi
 %postun fsnode
 if [ "$1" -ge 1 ]
 then
+	if [ -d /run/systemd/system ]; then
+		units=`systemctl list-unit-files --no-legend 'gfsd*.service' 2>/dev/null | awk '{ print $1 }'`
+		[ -z "$units" ] ||
+			systemctl try-restart $units > /dev/null 2>&1 || :
+	fi
 	# XXX This doesn't deal with /etc/init.d/gfsd-IP_ADDRESS.
 	if [ -f /etc/init.d/gfsd ] && /sbin/service gfsd status > /dev/null 2>&1
 	then
@@ -349,6 +369,10 @@ fi
 %postun server
 if [ "$1" -ge 1 ]
 then
+	if [ -d /run/systemd/system ]; then
+		systemctl try-restart gfmd.service gfmd-slave.service \
+			> /dev/null 2>&1 || :
+	fi
 	if [ -f /etc/init.d/gfmd ] && /sbin/service gfmd status > /dev/null 2>&1
 	then
 		/sbin/service gfmd restart > /dev/null 2>&1 || :
@@ -359,11 +383,12 @@ fi
 
 # Part 3  file list
 %files doc
-%defattr(-,root,root)
 %if %{gfarm_v2_not_yet}
 %{man_prefix}/man1/gfarm_agent.1*
 %{man_prefix}/man1/gfcd.1*
 %endif
+%{man_prefix}/man1/gfarm-pcp.1*
+%{man_prefix}/man1/gfarm-prun.1*
 %{man_prefix}/man1/gfarmbb.1*
 %{man_prefix}/man1/gfchgrp.1*
 %{man_prefix}/man1/gfchmod.1*
@@ -556,6 +581,8 @@ fi
 %{man_prefix}/ja/man1/gfarm_agent.1*
 %{man_prefix}/ja/man1/gfcd.1*
 %endif
+%{man_prefix}/ja/man1/gfarm-pcp.1*
+%{man_prefix}/ja/man1/gfarm-prun.1*
 %{man_prefix}/ja/man1/gfarmbb.1*
 %{man_prefix}/ja/man1/gfchgrp.1*
 %{man_prefix}/ja/man1/gfchmod.1*
@@ -727,6 +754,8 @@ fi
 %{html_prefix}/en/ref/man1/gfarm_agent.1.html
 %{html_prefix}/en/ref/man1/gfcd.1.html
 %endif
+%{html_prefix}/en/ref/man1/gfarm-pcp.1.html
+%{html_prefix}/en/ref/man1/gfarm-prun.1.html
 %{html_prefix}/en/ref/man1/gfarmbb.1.html
 %{html_prefix}/en/ref/man1/gfchgrp.1.html
 %{html_prefix}/en/ref/man1/gfchmod.1.html
@@ -914,6 +943,7 @@ fi
 %{html_prefix}/en/ref/man8/config-gfarm.8.html
 %{html_prefix}/en/ref/man8/config-gfsd.8.html
 %{html_prefix}/en/user/index.html
+%{html_prefix}/en/user/auth.html
 %{html_prefix}/en/user/auth-sharedsecret.html
 %{html_prefix}/en/user/auth-gsi.html
 %{html_prefix}/en/user/auth-tls.html
@@ -923,7 +953,9 @@ fi
 %{html_prefix}/en/user/multitenancy.html
 %{html_prefix}/en/user/redundancy-tutorial.html
 %{html_prefix}/en/user/samba-gfarmfs.html
+%{html_prefix}/en/user/smboverssh.html
 %if %{gfarm_v2_not_yet}
+%{html_prefix}/en/user/export-gfarm.html
 %{html_prefix}/en/user/nfs-gfarmfs.html
 %endif
 %{html_prefix}/ja/ref/index.html
@@ -931,6 +963,8 @@ fi
 %{html_prefix}/ja/ref/man1/gfarm_agent.1.html
 %{html_prefix}/ja/ref/man1/gfcd.1.html
 %endif
+%{html_prefix}/ja/ref/man1/gfarm-pcp.1.html
+%{html_prefix}/ja/ref/man1/gfarm-prun.1.html
 %{html_prefix}/ja/ref/man1/gfarmbb.1.html
 %{html_prefix}/ja/ref/man1/gfchgrp.1.html
 %{html_prefix}/ja/ref/man1/gfchmod.1.html
@@ -1110,8 +1144,9 @@ fi
 %{html_prefix}/ja/user/export-gfarm.html
 %{html_prefix}/ja/user/nfs-gfarmfs.html
 %endif
-%{html_prefix}/ja/user/smboverssh.html
 %{html_prefix}/pic/Gfarm_logo_tate_color.svg
+%{doc_prefix}/INSTALL-manual-en.md
+%{doc_prefix}/INSTALL-manual-ja.md
 %{doc_prefix}/INSTALL.en
 %{doc_prefix}/INSTALL.ja
 %{doc_prefix}/INSTALL.RPM.en
@@ -1124,14 +1159,26 @@ fi
 %{doc_prefix}/RELNOTES
 %{doc_prefix}/OVERVIEW.en
 %{doc_prefix}/OVERVIEW.ja
+%{doc_prefix}/SETUP-manual-en.md
+%{doc_prefix}/SETUP-manual-ja.md
 %{doc_prefix}/SETUP.en
 %{doc_prefix}/SETUP.ja
 %{doc_prefix}/SETUP.private.en
 %{doc_prefix}/SETUP.private.ja
+%{doc_prefix}/DEVELOPER
 %{doc_prefix}/Gfarm-FAQ.en
 %{doc_prefix}/Gfarm-FAQ.ja
 %{doc_prefix}/KNOWN_PROBLEMS.en
 %{doc_prefix}/KNOWN_PROBLEMS.ja
+%{doc_prefix}/iostat-dev.ja
+%{doc_prefix}/iostat-setup.ja
+%{doc_prefix}/voms-dev.ja
+%{doc_prefix}/voms-install.ja
+%{doc_prefix}/xattr-dev.ja
+%{doc_prefix}/xattr-install.ja
+%{doc_prefix}/xattr-man.ja
+%{doc_prefix}/automount.en.md
+%{doc_prefix}/automount.ja.md
 %{doc_prefix}/encfs.en.md
 %{doc_prefix}/encfs.ja.md
 %{doc_prefix}/quota.en
@@ -1149,7 +1196,6 @@ fi
 %{doc_prefix}/gfperf/USING-gfperf.ja
 
 %files libs
-%defattr(-,root,root)
 %{lib_prefix}/libgfarm.so.1
 %{lib_prefix}/libgfarm.so.1.0.0
 %{lib_prefix}/libgfutil.so.1
@@ -1166,7 +1212,6 @@ fi
 %endif
 %{lib_prefix}/libgfperf.so.1
 %{lib_prefix}/libgfperf.so.1.0.0
-%dir %{lib_prefix}/pkgconfig
 %{lib_prefix}/pkgconfig/gfarm.pc
 %dir %{share_prefix}
 %dir %{share_prefix}/config
@@ -1174,7 +1219,6 @@ fi
 %{share_prefix}/config/config-gfarm.common
 
 %files client
-%defattr(-,root,root)
 %{prefix}/bin/gfarm-pcp
 %{prefix}/bin/gfarm-prun
 %{prefix}/bin/gfarm-ptool
@@ -1299,7 +1343,6 @@ fi
 %{share_prefix}/gfperf-web/view_result.php
 
 %files fsnode
-%defattr(-,root,root)
 %{prefix}/bin/config-gfsd
 %{prefix}/bin/gfarm.arch.guess
 %{prefix}/bin/gfspooldigest
@@ -1321,7 +1364,6 @@ fi
 %{share_prefix}/config/unconfig-gfsd.sh.in
 
 %files ganglia
-%defattr(-,root,root)
 %{prefix}/bin/config-gfmd-iostat
 %{prefix}/bin/config-gfsd-iostat
 %dir %{share_prefix}
@@ -1330,7 +1372,6 @@ fi
 %{share_prefix}/ganglia
 
 %files server
-%defattr(-,root,root)
 %{prefix}/sbin/gfmd
 %{prefix}/bin/config-gfarm
 %{prefix}/bin/config-gfarm-update
@@ -1379,7 +1420,6 @@ fi
 %{share_prefix}/ruby/gfjournalfile.rb
 
 %files devel
-%defattr(-,root,root)
 %{prefix}/include/gfarm/gfarm.h
 %{prefix}/include/gfarm/gfarm_config.h
 %{prefix}/include/gfarm/error.h
@@ -1394,19 +1434,14 @@ fi
 # XXX - this should not be here
 %{prefix}/include/gfarm/gfarm_msg_enums.h
 %{lib_prefix}/libgfutil.a
-%{lib_prefix}/libgfutil.la
 %{lib_prefix}/libgfutil.so
 %{lib_prefix}/libgfarm.a
-%{lib_prefix}/libgfarm.la
 %{lib_prefix}/libgfarm.so
 %if %{globus}
 %{lib_prefix}/libgfsl_gsi.a
-%{lib_prefix}/libgfsl_gsi.la
 %endif
 %if %{kerberos}
 %{lib_prefix}/libgfsl_kerberos.a
-%{lib_prefix}/libgfsl_kerberos.la
 %endif
 %{lib_prefix}/libgfperf.a
-%{lib_prefix}/libgfperf.la
 %{lib_prefix}/libgfperf.so

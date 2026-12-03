@@ -24,6 +24,7 @@ Table of contents
   - mount
 * Further examples of advanced functionality
   - File replica creation
+  - Automatic file replica creation
 
 About this document
 ===================
@@ -52,8 +53,8 @@ without the root privilege.
 Overview
 ========
 
-To introduce the Gfarm file system, configure a metadata server at first,
-then configure file system nodes, and clients.
+To introduce the Gfarm file system, configure a metadata server first,
+then configure file system nodes and clients.
 
 After that, register Gfarm global users including not only regular
 users but also global users with administrative privilege or
@@ -93,7 +94,7 @@ you disallow packets of icmp type:3 (unreachable) code:4 (need fragment),
 the path MTU discovery feature stops working, and the communication
 performance may drop or the communication itself may stop working in
 some cases.
-For other types of icmp packets, disalllowing them may delay detection
+For other types of icmp packets, disallowing them may delay detection
 of a communication error, or may prevent Gfarm related programs from
 getting a reason of an error.
 
@@ -135,7 +136,8 @@ To begin with, the following information is required:
   global username by default.  This mapping from the account name of
   the operating system to the Gfarm global username can be customized
   by a user mapfile that is specified by 'local_user_map' directive in
-  gfarm2.conf file.
+  gfarm2.conf file.  Each line of the user mapfile consists of a Gfarm
+  global username and a local account name, separated by spaces.
 
   In case of GSI and TLS client certificate authentications, a user
   having the specified subject DN is an administrator for a Gfarm file
@@ -147,8 +149,8 @@ To begin with, the following information is required:
   Thus, these two users cannot be used for either usual Gfarm access or
   administrative access.
 
-Run 'config-gfarm' to configure a Gfarm file system.  First, make
-sure the default setting with the -t option.  With the -t option,
+Run 'config-gfarm' to configure a Gfarm file system.  First, check
+the default settings with the -t option.  With the -t option,
 nothing is really executed except for the display of the settings for
 configuration.
 
@@ -161,11 +163,13 @@ configuration.
 	# config-gfarm -t -A <global_admin_name> -a gsi_auth -D <Subject DN>
 
 The -a option specifies the authentication method in Gfarm file
-system.  The default is shared secret authentication (sharedsecret).
+system.  It can be specified multiple times.  If it is not specified,
+all available authentication methods, including shared secret
+authentication (sharedsecret), are enabled.
 Available authentication methods are 'sharedsecret',
 'tls_sharedsecret', 'tls_client_certificate', 'gsi_auth', 'gsi',
-'kerberos_auth', and 'kerberos'.  For details, refer to
-html/en/user/index.html, a manual page of gfarm2.conf(5) and
+'kerberos_auth', 'kerberos', 'sasl_auth', and 'sasl'.  For details,
+refer to html/en/user/index.html, a manual page of gfarm2.conf(5) and
 Gfarm-FAQ.en.  The -D option is only required for GSI and TLS client
 certificate authentications.
 
@@ -176,7 +180,7 @@ enables failover of gfmd.  For details, see tutorial of master-slave
 metadata servers. (html/en/user/redundancy-tutorial.html)
 
 You can modify any default parameter with the option shown in [ ].
-When you have confirmed the parameter, run 'config-gfarm' by the root
+When you have confirmed the parameters, run 'config-gfarm' by the root
 user without the -t option.
 
    In case of sharedsecret:
@@ -187,7 +191,7 @@ user without the -t option.
 
 	# config-gfarm -A <global_admin_name> -a gsi_auth -D <Subject DN>
 
-the config-gfarm command performs the following processes, in that order:
+The config-gfarm command performs the following steps, in this order:
 
   1. creates directories for the backend database, automatically generates
      configuration files for it, and builds the backend database.
@@ -205,7 +209,7 @@ the config-gfarm command performs the following processes, in that order:
        as an option of the config-gfarm command.  In this case, etc
        directory is created under the specified directory, and it is
        the <sysconfdir>.
-       <sysconfdir> is assumed as /etc in the following command line
+       <sysconfdir> is assumed to be /etc in the following command line
        examples.
 
   3. automatically generates scripts (or configuration files) to
@@ -229,7 +233,7 @@ it is necessary to create a '_gfarmfs' user and a shared secret key.
 	# useradd -c "Gfarm gfsd" -m _gfarmfs
 
   Note that --force-badname option may be required for useradd on
-  Debian.  We recommend to create a home directory in NFS if
+  Debian.  We recommend creating a home directory in NFS if
   available.
 
 Create a shared secret key '~/.gfarm_shared_key' for the _gfarmfs user
@@ -254,39 +258,25 @@ the CPU load of gfmd by using the following directive in gfmd.conf:
 Do not use this option, if any home directory is shared by NFS
 which does not have the no_root_squash option.
 
-In case of the GSI or TLS, you should prepare a host certificate
-and/or client certificates.  For details, see html/en/user/index.html.
+In case of GSI or TLS authentication, you should prepare a host
+certificate and/or client certificates.  For details, see
+html/en/user/index.html.
 
 You can check whether the metadata server gfmd is running or not by
-the following command execution;
+executing the following command:
 
-  Red Hat Enterprise Linux 7 or later:
+  Linux with systemd:
 	# systemctl status gfmd.service
 
   Others:
 	# /etc/init.d/gfmd status
-
-For the automatic startup during the boot process, type the following
-commands;
-
-  Red Hat Enterprise Linux 7 or later:
-	# systemctl enable gfarm-pgsql.service
-	# systemctl enable gfmd.service
-
-  Red Hat Enterprise Linux 6 or earlier:
-	# chkconfig --add gfmd
-	# chkconfig --add gfarm-pgsql
-
-  Debian:
-	# update-rc.d gfmd defaults
-	# update-rc.d gfarm-pgsql defaults
 
 If you would like to remove all files generated by config-gfarm,
 please use <sysconfdir>/unconfig-gfarm.sh.
 
 	# /etc/unconfig-gfarm.sh
 
-This command asks confirmation as follows:
+This command asks for confirmation as follows:
 
 	Do you unconfigure gfarm? [y/n]:
 
@@ -294,37 +284,42 @@ If you answer "y", the gfmd daemon will be stopped, and generated
 configuration files will be removed.  Also, all metadata of this
 Gfarm file system will be removed.
 
-What the unconfig-gfarm.sh command does can be seen by specifying -t option
-to the unconfig-gfarm.sh command before actually removing the files.
+What the unconfig-gfarm.sh command does can be seen by specifying the
+-t option to the unconfig-gfarm.sh command before actually removing
+the files.
 
 Configuration of a Gfarm file system node
 =========================================
 
 To set up a Gfarm file system node, the root privilege is required.
 
-Create a '_gfarmfs' user if not exist.  This user is a system account
-for a gfsd I/O daemon.
+Create a '_gfarmfs' user if it does not exist.  This user is a system
+account for the gfsd I/O daemon.
 
 	# useradd -c "Gfarm gfsd" -m _gfarmfs
 
 In case of the shared secret authentication, copy the shared secret
-key ".gfarm_shared_key" in the _gfarmfs's directory from the metadata
-server if the home directory is not shared by NFS.
+key ".gfarm_shared_key" to the home directory of _gfarmfs from the
+metadata server if the home directory is not shared by NFS.
 
   Note that the permission of ".gfarm_shared_key" file should be '0600'
   and the owner should be '_gfarmfs'.
 
-  The ".gfarm_shared_key" file will be void after the expiration period
+  The ".gfarm_shared_key" file will be invalid after the expiration period
   specified by the -p option of the gfkey command.  Thus, you have to
   redistribute the key file to all file system nodes before the period.
 
 In case of the GSI and TLS authentications, obtain a service
-certificate for the gfsd.
+certificate for the gfsd.  Note that the common name (CN) of the
+distinguished name of the service certificate must be
+"gfsd/<hostname of the file system node>".  For example, the CN for
+the file system node "linux-1.example.com" is
+"CN=gfsd/linux-1.example.com".
 
   Copy the certificate to /etc/grid-security/gfsd/gfsdcert.pem,
   and the private key to /etc/grid-security/gfsd/gfsdkey.pem,
-  and change the owner to '_gfarmfs'.
-  The permission of gfsdkey.pem should be 0400.
+  and change the owner of the directory and the files to '_gfarmfs'.
+  The permission of gfsdkey.pem should be 0600.
 
   If you would like to execute two or more gfsd servers on the same host
   using virtual IP addresses, you need to specify the hostname or
@@ -334,8 +329,8 @@ certificate for the gfsd.
   and the location of gfsd private key should be
   /etc/grid-security/gfsd-<hostname or IP address>/gfsdkey.pem
 
-Copy <sysconfdir>/gfarm2.conf from the metadata server that is created
-by 'config-gfarm'.
+Copy <sysconfdir>/gfarm2.conf, which was created by 'config-gfarm',
+from the metadata server.
 
   '<sysconfdir>' represents a directory for configuration files,
   specified by --sysconfdir option of 'configure' at the compilation
@@ -343,12 +338,12 @@ by 'config-gfarm'.
   Gfarm from the RPM binary packages, <sysconfdir> is '/etc'.
   If --prefix <directory> option is specified as an option of config-gfsd
   command, <sysconfdir> will be "etc" directory under the directory.
-  <sysconfdir> is assumed as /etc in the following command line
+  <sysconfdir> is assumed to be /etc in the following command line
   examples.
 
 Run 'config-gfsd' to set up a spool directory in a local file system
 on the file system node, and register it in the metadata server.
-First, make sure of the default setting with the -t option.  With the -t
+First, check the default settings with the -t option.  With the -t
 option, nothing is really executed except for display of the settings for
 configuration.
 
@@ -360,16 +355,18 @@ configuration.
   physical files in Gfarm file system.  Note that the spool directory
   should be a non-shared area among file system nodes.
 
-When you have confirmed the parameter, run 'config-gfsd' by the root
+When you have confirmed the parameters, run 'config-gfsd' by the root
 user without the -t option.
 
 	# config-gfsd /var/gfarm
 
 'config-gfsd' creates the startup script in <sysconfdir>/init.d/gfsd
-(or <sysconfdir>/rc.d/gfsd, according to operating system).
+(or <sysconfdir>/rc.d/gfsd, according to operating system).  On Linux
+with systemd, it creates the unit configuration file
+/etc/systemd/system/gfsd.service instead.
 
-Finally, 'config-gfsd' displays a command line of 'gfhost' that would
-be executed by an administrator in Gfarm file system.
+Finally, 'config-gfsd' displays a command line of 'gfhost' that should
+be executed by an administrator of the Gfarm file system.
 
 Ask the administrator to execute the displayed text.
 
@@ -380,7 +377,7 @@ Ask the administrator to execute the displayed text.
   client certificate authentication, use a user certificate specified
   by the -D option of config-gfarm.
 
-	$ /usr/bin/gfhost -c -a i386-fedora5-linux -p 600 -n 2 node1.example.org
+	$ /usr/bin/gfhost -c -a x86_64-rocky9.5-linux -p 600 -n 8 node1.example.org
 
   In case of the shared secret authentication, and if account names
   of Gfarm users on the operating system are different from
@@ -389,39 +386,32 @@ Ask the administrator to execute the displayed text.
 
 Start gfsd by the root user.
 
-  Red Hat Enterprise Linux 7 or later:
+  Linux with systemd:
 	# systemctl start gfsd.service
 
   Others:
 	# /etc/init.d/gfsd start
 
-You can check whether the gfsd is running or not by the following
-command execution;
+You can check whether gfsd is running or not by executing the
+following command:
 
-  Red Hat Enterprise Linux 7 or later:
+  Linux with systemd:
 	# systemctl status gfsd.service
 
   Others:
 	# /etc/init.d/gfsd status
 
-For the automatic startup during the boot process, type the following
-command.
+For the automatic startup during the boot process on Linux with
+systemd, type the following command.
 
-  Red Hat Enterprise Linux 7 or later:
 	# systemctl enable gfsd.service
-
-  Red Hat Enterprise Linux 6 or earlier:
-	# chkconfig --add gfsd
-
-  Debian:
-	# update-rc.d gfsd defaults
 
 If you would like to remove all files generated by config-gfsd,
 please use <sysconfdir>/unconfig-gfsd.sh.
 
 	# /etc/unconfig-gfsd.sh
 
-This command asks confirmation as follows:
+This command asks for confirmation as follows:
 
 	Do you run unconfiguration? [y/n]:
 
@@ -430,21 +420,22 @@ startup scripts will be removed.  Also, all Gfarm file system data
 on this file system node will be removed.
 
 Finally, 'unconfig-gfsd.sh' displays a command line of 'gfhost'
-that would be executed by an administrator in Gfarm file system.
+that should be executed by an administrator of the Gfarm file system.
 Execute the displayed text by the user who executed the "gfhost -c"
-command above.  An example of the commmand is the following:
+command above.  An example of the command is the following:
 
 	$ /usr/bin/gfhost -d node1.example.org
 
-What the unconfig-gfsd.sh command does can be seen by specifying -t option
-to the unconfig-gfsd.sh command before actually removing the files.
+What the unconfig-gfsd.sh command does can be seen by specifying the
+-t option to the unconfig-gfsd.sh command before actually removing
+the files.
 
 Configuration of a Gfarm client node
 ====================================
 
 Copy /etc/gfarm2.conf from the metadata server to the client node.
 
-  This setting can be substituted for copying to ~/.gfarm2rc.
+  Instead, you can copy it to ~/.gfarm2rc.
 
 In case of the shared secret authentication:
 
@@ -453,16 +444,15 @@ In case of the shared secret authentication:
       there is nothing to do.
 
    If not:
-      run the "gfkey -f -p <expiration_time_by_second>" command by
-      the each user's privilege which correspond to Gfarm global
-      users.  The command creates ".gfarm_shared_key" file in
-      each user's home directory.  Then copy the file to each user's
-      home directory on all metadata servers, all file system nodes,
-      and all client nodes.
+      run the "gfkey -f -p <expiration_time_by_second>" command as
+      each user corresponding to a Gfarm global user.  The command
+      creates ".gfarm_shared_key" file in each user's home directory.
+      Then copy the file to each user's home directory on all metadata
+      servers, all file system nodes, and all client nodes.
       Make sure that the mode of the ".gfarm_shared_key" file is '0600',
       and the owner of the file is each user.
-      Because the key will be void after the <expiration_time_by_second>
-      have passed, you must redo the key generation and the copy before
+      Because the key will be invalid after <expiration_time_by_second>
+      seconds have passed, you must redo the key generation and the copy before
       the expiration.
 
    If account names of Gfarm users on the operating system are different
@@ -493,28 +483,29 @@ o gfhost - file system node information
 with the metadata server.
 
 	$ gfhost -M
-	i386-fedora3-linux 2 linux-1.example.com 600 0
-	i386-fedora3-linux 2 linux-2.example.com 600 0
-	i386-fedora3-linux 2 linux-3.example.com 600 0
-	i386-redhat8.0-linux 1 linux-4.example.com 600 0
-	sparc-sun-solaris8 1 solaris-1.example.com 600 0
-	sparc-sun-solaris8 1 solaris-2.example.com 600 0
+	x86_64-rocky9.5-linux 8 linux-1.example.com 600 0
+	x86_64-rocky9.5-linux 8 linux-2.example.com 600 0
+	x86_64-rocky9.5-linux 8 linux-3.example.com 600 0
+	x86_64-rocky9.5-linux 4 linux-4.example.com 600 0
+	x86_64-rocky9.5-linux 4 linux-5.example.com 600 0
+	x86_64-rocky9.5-linux 4 linux-6.example.com 600 0
 	...
 
 'gfhost -l' displays the status of the file system nodes.
 
 	$ gfhost -l
-	0.01/0.03/0.03 s i386-fedora3-linux 2 linux-1.example.com 600 0(10.0.0.1)
-	0.00/0.00/0.00 s i386-fedora3-linux 2 linux-2.example.com 600 0(10.0.0.2)
-	-.--/-.--/-.-- - i386-fedora3-linux 2 linux-3.example.com 600 0(10.0.0.3)
-	0.00/0.02/0.00 x i386-redhat8.0-linux 1 linux-4.example.com 600 0(10.0.0.4)
-	0.10/0.00/0.00 G sparc-sun-solaris8 1 solaris-1.example.com 600 0(10.0.1.1)
-	x.xx/x.xx/x.xx - sparc-sun-solaris8 1 solaris-2.example.com 600 0(10.0.1.2)
+	0.01/0.03/0.03 s x86_64-rocky9.5-linux 8 linux-1.example.com 600 0(10.0.0.1)
+	0.00/0.00/0.00 s x86_64-rocky9.5-linux 8 linux-2.example.com 600 0(10.0.0.2)
+	-.--/-.--/-.-- - x86_64-rocky9.5-linux 8 linux-3.example.com 600 0(10.0.0.3)
+	0.00/0.02/0.00 x x86_64-rocky9.5-linux 4 linux-4.example.com 600 0(10.0.0.4)
+	0.10/0.00/0.00 G x86_64-rocky9.5-linux 4 linux-5.example.com 600 0(10.0.1.1)
+	x.xx/x.xx/x.xx - x86_64-rocky9.5-linux 4 linux-6.example.com 600 0(10.0.1.2)
 	...
 
-The second field shows the status of authentication with the file system
-node.  's', 'g', and 'G' show successful authentication, while 'x'
-shows an authentication failure.
+The second field shows the authentication method with the file system
+node, for example, 's' for the shared secret authentication.  'x'
+shows an authentication failure, and '-' shows that the authentication
+was not tried.  For details, refer to the man page of gfhost.
 
 '-.--/-.--/-.--' in the first field shows that gfsd has not executed
 correctly, and 'x.xx/x.xx/x.xx' shows the file system node is probably
@@ -522,14 +513,14 @@ down.
 
 o gfdf - storage capacity
 
-'gfdf' displays capacity of each file system node and the total
+'gfdf' displays the capacity of each file system node and the total
 capacity.
 
 	$ gfdf
 	   1K-blocks        Used       Avail Use% Host
 	  1824815008      213068  1824601940   0% linux-1.example.com
 	  6835798016    71836400  6763961616   1% linux-2.example.com
-	  1669232308    44224088  1625008220   3% solaris-1.example.com
+	  1669232308    44224088  1625008220   3% linux-5.example.com
 	-----------------------------------------
 	 10329845332   116273556 10213571776   1%
 
@@ -557,10 +548,10 @@ a Gfarm global user.
   A Gfarm administrator specified by the -A option of the config-gfarm
   command is automatically registered as a Gfarm global user which has
   the Gfarm administrative privilege.
-  Thus, it not necessary to register the user by the gfuser command.
+  Thus, it is not necessary to register the user by the gfuser command.
 
-For user registration, execute gfuser command.
-This requires the Gfarm administrative privilege;
+For user registration, execute the gfuser command.
+This requires the Gfarm administrative privilege:
 
 	$ gfuser -c global_username realname homedir gsi_dn
 
@@ -571,14 +562,14 @@ used in GSI or TLS client certificate authentication.
 
   'homedir' is not used for now.
 
-When 'realname' includes a space, it is necessary to quote.  The
-following example registers a global user 'foo';
+When 'realname' includes a space, it is necessary to quote it.  The
+following example registers a global user 'foo':
 
 	$ gfuser -c foo "foo bar" /home/foo ""
 
 Next, it is necessary to create a home directory for the user.
-This should be done by a user which have the gfarmroot privilege.
-Because there is no user which has the gfarmroot privilege by default,
+This should be done by a user who has the gfarmroot privilege.
+Because there is no user who has the gfarmroot privilege by default,
 it's necessary to add the privilege by the gfgroup command
 described in the next section, before invoking the following commands.
 
@@ -595,8 +586,8 @@ Also, you have to create a shared secret key for all global users
 including users with administrative privilege and gfarmroot privilege,
 and copy the key to the home directory on all metadata servers,
 all file system nodes and all client nodes.
-Please read "Configuration of a Gfarm client node" section above
-about the detail of the key creation and distribution.
+Please read the "Configuration of a Gfarm client node" section above
+for details of the key creation and distribution.
 
 Gfarm administrative privilege and gfarmroot privilege
 ======================================================
@@ -614,11 +605,11 @@ The following displays the members.
 
 	$ gfgroup -l gfarmadm
 
-To add the members, use 'gfgroup -ma' command.
+To add members, use the 'gfgroup -ma' command.
 
 	$ gfgroup -ma gfarmadm user1 user2 ...
 
-The member of the "gfarmroot" group have the gfarmroot privilege.
+The members of the "gfarmroot" group have the gfarmroot privilege.
 
 	$ gfgroup -ma gfarmroot user1 user2 ...
 
@@ -631,9 +622,9 @@ o File copy
 
 Files can be copied into the Gfarm file system by the 'gfreg' command.
 
-	$ gfreg .gfarmrc foo
+	$ gfreg .gfarm2rc foo
 
-This example shows that a local file .gfarmrc is copied to foo, more
+This example shows that a local file .gfarm2rc is copied to foo, more
 exactly /foo, in the Gfarm file system.
 
 o File access
@@ -654,11 +645,11 @@ Gfarm file system.
 	$ mkdir /tmp/foo
 	$ gfarm2fs /tmp/foo
 
-After mounting the Gfarm file system, any file system access can be
-available by usual commands.  To unmount it, use the 'fusermount' with
-the -u option.
+After mounting the Gfarm file system, files can be accessed by usual
+commands.  To unmount it, use 'fusermount3' (or 'fusermount' for
+FUSE 2) with the -u option.
 
-	$ fusermonut -u /tmp/foo
+	$ fusermount3 -u /tmp/foo
 
 For details, refer to documents in the gfarm2fs package.
 
@@ -668,11 +659,12 @@ Further examples of advanced functionality
 o File replica creation
 
 Each file in the Gfarm file system can have several file copies that
-can be stored on two and more file system nodes.
+can be stored on two or more file system nodes.
 
 Multiple file copies of a file enable access to the file even when one
 of the file system nodes is down.  Moreover, it prevents access
-performance deterioration by accessing different file copies.
+performance deterioration by distributing access among different file
+copies.
 
 The 'gfwhere' command displays the location of file copies, or a replica
 catalog, of the specified files.
@@ -697,7 +689,7 @@ the number at the root directory by the gfncopy command.
 	$ gfncopy -s 2 /
 
 File replicas will be created after the close operation when the file
-is created, or updated.  When a file system node is down, required
-number of file repilcas are automatically created after an interval
-specified by replica_check_host_down_tresh.  Default interval is 3
+is created or updated.  When a file system node is down, the required
+number of file replicas is automatically created after an interval
+specified by replica_check_host_down_thresh.  Default interval is 3
 hours.

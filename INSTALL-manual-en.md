@@ -18,7 +18,7 @@ By default, connections to the metadata server (gfmd) use TCP port 601, and conn
 
 If there are restrictions on outbound ports, open them to allow connections on the ports listed above.
 
-### Gfarm Installation
+### Gfarm installation
 
 #### Required packages
 
@@ -35,7 +35,7 @@ The following is for Rocky Linux 9.
 # dnf -y install golang python3
 # dnf -y install python3-docopt python3-schema
 # dnf config-manager --set-enabled crb
-# dnf -y install fuse fuse-devel libacl-devel
+# dnf -y install fuse3 fuse3-devel libacl-devel
 # dnf -y install jq wget git
 # dnf -y install libpq-devel postgresql postgresql-server ruby
 ```
@@ -50,7 +50,7 @@ The following is for Ubuntu 24.04.
 # apt-get -y install libsasl2-dev sasl2-bin libscitokens-dev
 # apt-get -y install golang python3
 # apt-get -y install python3-docopt python3-schema
-# apt-get -y install fuse libfuse-dev libacl1-dev
+# apt-get -y install fuse3 libfuse3-dev libacl1-dev
 # apt-get -y install jq wget curl git
 # apt-get -y install python3-venv bzip2 xz-utils
 # apt-get -y install libpq-dev postgresql postgresql-client ruby
@@ -81,9 +81,9 @@ Enable nscd to run at OS startup, and start it.
 
 #### Time synchronization
 
-Since Gfarm cannot be accessed if the time is out of sync, the time is synchronized using NTP (Network Time Protocol) or similar.
+Since Gfarm cannot be accessed if the time is out of sync, synchronize the time using NTP (Network Time Protocol) or similar.
 
-#### CA Certificates
+#### CA certificates
 
 Install CA certificates `$CAHASH.0` in `/etc/pki/tls/certs/gfarm`.
 
@@ -92,19 +92,29 @@ Install CA certificates `$CAHASH.0` in `/etc/pki/tls/certs/gfarm`.
 Download the cyrus-sasl-xoauth2-idp source code from the following URL:  
 <https://github.com/oss-tsukuba/cyrus-sasl-xoauth2-idp/releases>
 
-This document describes version 1.0.2, but if a newer version is available, use the latest version.
+This document describes version 1.1.0, but if a newer version is available, use the latest version.
 
-Compile as any user (does not need to be root), then install with the root privilege.
+Compile as any user (does not need to be root), then install with root privileges.
 
 ```console
-$ wget --content-disposition \
-  https://github.com/oss-tsukuba/cyrus-sasl-xoauth2-idp/archive/1.0.2.tar.gz
-$ tar pxf cyrus-sasl-xoauth2-idp-1.0.2.tar.gz
-$ cd cyrus-sasl-xoauth2-idp-1.0.2
+$ OSSURL=https://github.com/oss-tsukuba
+$ PKG=cyrus-sasl-xoauth2-idp
+$ VER=1.1.0
+$ wget --content-disposition $OSSURL/$PKG/archive/$VER.tar.gz
+$ tar pxf $PKG-$VER.tar.gz
+$ cd $PKG-$VER
 $ ./autogen.sh
 $ ./configure --libdir=$(pkg-config --variable=libdir libsasl2)
 $ make
 $ sudo make install
+```
+
+For RPM packages, follow the steps below.
+
+```console
+$ wget $OSSURL/$PKG/releases/download/$VER/$PKG-$VER-1.src.rpm
+$ rpmbuild --rebuild $PKG-$VER-1.src.rpm
+$ sudo rpm -Uvh rpmbuild/RPMS/*/$PKG-*
 ```
 
 For metadata servers and filesystem nodes, set up the configuration file `gfarm.conf`.
@@ -121,7 +131,7 @@ xoauth2_user_claim: xxxx
 xoauth2_issuers: xxxx
 ```
 
-For client, set up the configuration file `gfarm-client.conf`.
+For clients, set up the configuration file `gfarm-client.conf`.
 
 ```console
 # vi $(pkg-config --variable=libdir libsasl2)/sasl2/gfarm-client.conf
@@ -138,18 +148,35 @@ Set an appropriate value for `xxxx`.
 Download the Gfarm source code from the following URL:  
 <https://github.com/oss-tsukuba/gfarm/releases>
 
-This document describes version 2.8.7, but if a newer version is available, use the latest version.
+This document describes version 2.8.12, but if a newer version is available, use the latest version.
 
-Compile as any user (does not need to be root), then install with the root privilege.
+Compile as any user (does not need to be root), then install with root privileges.
 
 ```console
-$ wget --content-disposition \
-  https://github.com/oss-tsukuba/gfarm/archive/2.8.7.tar.gz
-$ tar pxf gfarm-2.8.7.tar.gz
-$ cd gfarm-2.8.7
+$ OSSURL=https://github.com/oss-tsukuba
+$ PKG=gfarm
+$ VER=2.8.12
+$ wget --content-disposition $OSSURL/$PKG/archive/$VER.tar.gz
+$ tar pxf $PKG-$VER.tar.gz
+$ cd $PKG-$VER
 $ ./configure --sysconfdir=/etc --enable-xmlattr --enable-tls13 --enable-cyrus-sasl
 $ make
 $ sudo make install
+```
+
+On Rocky Linux, `/usr/local/bin` is not included in `secure_path` of sudo, so Gfarm commands such as `config-gfarm` cannot be executed by sudo.  Add it as follows.
+
+```console
+# echo 'Defaults secure_path = /sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin' > /etc/sudoers.d/secure_path
+# chmod 440 /etc/sudoers.d/secure_path
+```
+
+For RPM packages, follow the steps below.
+
+```console
+$ wget $OSSURL/$PKG/releases/download/$VER/$PKG-$VER-1.src.rpm
+$ GFARM_CONFIGURE_OPTION="--enable-xmlattr --enable-tls13 --enable-cyrus-sasl" rpmbuild --rebuild $PKG-$VER-1.src.rpm
+$ sudo rpm -Uvh rpmbuild/RPMS/*/$PKG-*
 ```
 
 #### Installing gfarm2fs
@@ -157,18 +184,28 @@ $ sudo make install
 gfarm2fs is required on the client.  Download the gfarm2fs source code from the following URL:  
 <https://github.com/oss-tsukuba/gfarm2fs/releases>
 
-This document describes version 1.2.22, but if a newer version is available, use the latest version.
+This document describes version 3.0.0, but if a newer version is available, use the latest version.
 
-Compile as any user (does not need to be root), then install with the root privilege.
+Compile as any user (does not need to be root), then install with root privileges.
 
 ```console
-$ wget --content-disposition \
-  https://github.com/oss-tsukuba/gfarm2fs/archive/1.2.22.tar.gz
-$ tar pxf gfarm2fs-1.2.22.tar.gz
-$ cd gfarm2fs-1.2.22
+$ OSSURL=https://github.com/oss-tsukuba
+$ PKG=gfarm2fs
+$ VER=3.0.0
+$ wget --content-disposition $OSSURL/$PKG/archive/$VER.tar.gz
+$ tar pxf $PKG-$VER.tar.gz
+$ cd $PKG-$VER
 $ ./configure --with-gfarm=/usr/local
 $ make
 $ sudo make install
+```
+
+For RPM packages, follow the steps below.
+
+```console
+$ wget $OSSURL/$PKG/releases/download/$VER/$PKG-$VER-1.src.rpm
+$ rpmbuild --rebuild $PKG-$VER-1.src.rpm
+$ sudo rpm -Uvh rpmbuild/RPMS/*/$PKG-*
 ```
 
 #### Installing jwt-agent
@@ -176,24 +213,34 @@ $ sudo make install
 jwt-agent is required on the client.  Download the jwt-agent source code from the following URL:  
 <https://github.com/oss-tsukuba/jwt-agent/releases>
 
-This document describes version 1.1.0, but if a newer version is available, use the latest version.
+This document describes version 1.1.2, but if a newer version is available, use the latest version.
 
-Compile as any user (does not need to be root), then install with the root privilege.
+Compile as any user (does not need to be root), then install with root privileges.
 
 ```console
-$ wget --content-disposition \
-  https://github.com/oss-tsukuba/jwt-agent/archive/1.1.0.tar.gz
-$ tar pxf jwt-agent-1.1.0.tar.gz
-$ cd jwt-agent-1.1.0
+$ OSSURL=https://github.com/oss-tsukuba
+$ PKG=jwt-agent
+$ VER=1.1.2
+$ wget --content-disposition $OSSURL/$PKG/archive/$VER.tar.gz
+$ tar pxf $PKG-$VER.tar.gz
+$ cd $PKG-$VER
 $ make
 $ sudo make PREFIX=/usr/local install
+```
+
+For RPM packages, follow the steps below.
+
+```console
+$ wget $OSSURL/$PKG/releases/download/$VER/$PKG-$VER-1.src.rpm
+$ rpmbuild --rebuild $PKG-$VER-1.src.rpm
+$ sudo rpm -Uvh rpmbuild/RPMS/*/$PKG-*
 ```
 
 #### Configuring core dump file output
 
 Configure the system to save core dump files related to Gfarm and the executable files at the time of the problem for a sufficient period of time to investigate the problem.
 
-The following is an example of configuring systemd-coredump and abrtd services to stop and keep core dump files in `/var/tmp`.
+The following is an example of stopping services such as systemd-coredump and abrtd, and keeping core dump files in `/var/tmp`.
 
 ##### Stopping core dump acquisition services
 
@@ -210,7 +257,7 @@ The following is for Ubuntu 24.04.
 # systemctl disable apport
 ```
 
-##### Checking kernel parameters
+##### Setting kernel parameters
 
 Create the configuration file `/etc/sysctl.d/gfarm.conf` with the following contents.
 
@@ -237,7 +284,7 @@ This setting will take effect after restarting the OS.
 
 ##### Setting the maximum size of core files for daemon processes
 
-If you are internally calling Gfarm-related programs or using daemon processes that utilize the Gfarm library, you will also need to configure the settings for daemon processes. Change or add the following to the `DefaultLimitCORE` setting in `/etc/systemd/system.conf`.
+If you use daemon processes that internally call Gfarm-related programs or use the Gfarm library, you also need to configure the settings for daemon processes. Change or add the following to the `DefaultLimitCORE` setting in `/etc/systemd/system.conf`.
 
 ```text
 DefaultLimitCORE=infinity
@@ -253,7 +300,7 @@ If you want to apply the setting without restarting the OS, execute the followin
 
 ### Testing
 
-These instructions verify client operations for an existing Gfarm file system.  If you do not have one, please refer to the setup manual.
+These instructions verify client operations for an existing Gfarm file system.  If you do not have one, please refer to the [setup manual](SETUP-manual-en.md).
 
 Place the Gfarm configuration file in `/etc/gfarm2.conf`.
 
@@ -279,13 +326,13 @@ $ gfstatus
 
 #### Checking with the gfhost command
 
-You can check the connection to storage servers with the `gfhost` command. First, check UDP connectivity.
+You can check the connection to filesystem nodes with the `gfhost` command. First, check UDP connectivity.
 
 ```console
 $ gfhost -lvuU
 ```
 
-The number on the far left indicates the server's load average. If it displays `-.--/-.--/-.--`, it indicates that the storage server is not running, and if it displays `x.xx/x.xx/x.xx`, it indicates that you cannot connect to that node.
+The number on the far left indicates the server's load average. If it displays `-.--/-.--/-.--`, it indicates that gfsd on the filesystem node is not running, and if it displays `x.xx/x.xx/x.xx`, it indicates that you cannot connect to that node.
 
 Next, verify TCP connectivity and authentication.
 
@@ -293,8 +340,7 @@ Next, verify TCP connectivity and authentication.
 $ gfhost -lvu
 ```
 
-The characters in the second column indicate the authentication result, with `x` indicating authentication failure and `-` indicating communication failure. If authentication using a token is successful, the result will be `A` or `a`. For details, refer to the `gfhost` man page.  
-<http://oss-tsukuba.org/gfarm/share/doc/gfarm/html/en/ref/man1/gfhost.1.html>
+The characters in the second column indicate the authentication result, with `x` indicating authentication failure and `-` indicating communication failure. If authentication using a token is successful, the result will be `A` or `a`. For details, refer to the [`gfhost` man page](https://oss-tsukuba.org/share/doc/gfarm/html/en/ref/man1/gfhost.1.html).
 
 #### Checking with the gfarm2fs command
 
@@ -311,6 +357,6 @@ $ cat a
 a
 $ rm a
 $ cd
-$ fusermount -u /tmp/gfarm
+$ fusermount3 -u /tmp/gfarm
 $ rmdir /tmp/gfarm
 ```

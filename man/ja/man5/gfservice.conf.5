@@ -1,13 +1,13 @@
 '\" t
 .\"     Title: gfservice.conf
-.\"    Author: [FIXME: author] [see http://docbook.sf.net/el/author]
-.\" Generator: DocBook XSL Stylesheets v1.76.1 <http://docbook.sf.net/>
-.\"      Date: 8 Mar 2013
+.\"    Author: [FIXME: author] [see http://www.docbook.org/tdg5/en/html/author]
+.\" Generator: DocBook XSL Stylesheets vsnapshot <http://docbook.sf.net/>
+.\"      Date: 14 May 2026
 .\"    Manual: Gfarm
 .\"    Source: Gfarm
 .\"  Language: English
 .\"
-.TH "GFSERVICE\&.CONF" "5" "8 Mar 2013" "Gfarm" "Gfarm"
+.TH "GFSERVICE\&.CONF" "5" "14 May 2026" "Gfarm" "Gfarm"
 .\" -----------------------------------------------------------------
 .\" * Define some portability stuff
 .\" -----------------------------------------------------------------
@@ -31,7 +31,6 @@
 gfservice.conf \- gfservice の設定ファイル
 .SH "DESCRIPTION"
 .PP
-
 \fBgfservice\fR
 は、設定をファイルから読み込みます。 (\fBgfservice\-agent\fR
 は設定ファイルを読みません。)
@@ -164,13 +163,12 @@ gfmd サーバー上で
 .PP
 \fIgfmd\fR\fI\fIn\fR\fR\fI_CONFIG_GFARM_OPTIONS\fR
 .RS 4
-
 \fBconfig\-gfarm\fR
 コマンドのオプションを指定します。 デフォルト値は、空文字列 (オプションなし) です。
 \fBgfservice\fR
 は
 \fBconfig\-gfarm\fR
-サブコマンド およびその他多くのサブコマンドを実行する際に、この変数を参照します。
+サブコマンド およびその他多くのサブコマンドを実行する際に、この変数を参照します。 認証タイプとして "sasl" のみが指定されている場合、全てのホストのgfarm2\&.confファイルに "tls_client_certificate" も認証タイプとして追加されます。
 \fBconfig\-gfarm\fR
 が完了した後であっても、この変数の宣言を 削除したり、編集したりはしないで下さい。
 .RE
@@ -180,17 +178,15 @@ gfmd サーバー上で
 リモートホスト上の gfmd をプライベートモードで動作させる場合は、この 変数に「true」をセットします。
 .RE
 .PP
-\fIgfmd\fR\fI\fIn\fR\fR\fI_AUTH_TYPE\fR
+\fIgfmd\fR\fI\fIn\fR\fR\fI_AUTH_TYPES\fR
 .RS 4
-認証タイプ ("sharedsecret", "gsi", "gsi_auth" のいずれか) を指定します。 この変数が定義されていない場合は、gfmd1 上で
-\fBconfig\-gfarm\fR
+認証タイプ ("sharedsecret", "sasl_auth", "sasl", "tls_sharedsecret", "tls_client_certificate", "kerberos_auth", "kerberos", "gsi_auth", または "gsi") を空白区切りの文字列で指定します。 この gfmd ホストに共有鍵秘密ファイルをコピーするかどうかを制御するために使用します。
+\fI gfmd1_CONFIG_GFARM_OPTIONS \fR
+に "sharedsecret"ないし "tls_sharedsecret" があれば 特に設定しなくても共有鍵秘密ファイルがコピーされます。 どちらの設定もなければ、gfmd1 上で
+\fB config\-gfarm \-T \fR
 を実行したときの
-\fIAUTH_TYPE\fR
-の値が採用されます。 (変数
-\fIgfmd1_CONFIG_GFARM_OPTIONS\fR
-の値によって、この ときの
-\fIAUTH_TYPE\fR
-の値は変わるので、注意して下さい。)
+\fIAUTH_TYPES\fR
+の値が採用されます。
 .RE
 .PP
 \fIgfmd\fR\fI\fIn\fR\fR\fI_CLUSTER_NAME\fR
@@ -250,7 +246,6 @@ gfsd サーバー上で
 .PP
 \fIgfsd\fR\fI\fIn\fR\fR\fI_CONFIG_GFSD_OPTIONS\fR
 .RS 4
-
 \fBconfig\-gfsd\fR
 コマンドのオプションを指定します。 デフォルト値は、空文字列 (オプションなし) です。
 \fBgfservice\fR
@@ -266,17 +261,15 @@ gfsd サーバー上で
 リモートホスト上の gfsd をプライベートモードで動作させる場合は、この 変数に「true」をセットします。
 .RE
 .PP
-\fIgfsd\fR\fI\fIn\fR\fR\fI_AUTH_TYPE\fR
+\fIgfsd\fR\fI\fIn\fR\fR\fI_AUTH_TYPES\fR
 .RS 4
-認証タイプ ("sharedsecret", "gsi", "gsi_auth" のいずれか) を指定します。 この変数が定義されていない場合は、gfmd1 上で
-\fBconfig\-gfarm\fR
+認証タイプ ("sharedsecret", "sasl_auth", "sasl", "tls_sharedsecret", "tls_client_certificate", "kerberos_auth", "kerberos", "gsi_auth", または "gsi") を空白区切りの文字列で指定します。 この gfsd ホストに共有鍵秘密ファイルをコピーするかどうかを制御するために使用します。
+\fI gfmd1_CONFIG_GFARM_OPTIONS \fR
+に "sharedsecret"ないし "tls_sharedsecret" があれば 特に設定しなくても共有鍵秘密ファイルがコピーされます。 どちらの設定もなければ、gfmd1 上で
+\fB config\-gfarm \-T \fR
 を実行したときの
-\fIAUTH_TYPE\fR
-の値が採用されます。 (変数
-\fIgfmd1_CONFIG_GFARM_OPTIONS\fR
-の値によって、この ときの
-\fIAUTH_TYPE\fR
-の値は変わるので、注意して下さい。)
+\fIAUTH_TYPES\fR
+の値が採用されます。
 .RE
 .PP
 \fIgfsd\fR\fI\fIn\fR\fR\fI_SSH\fR
@@ -315,7 +308,6 @@ Sudo コマンドのパスおよびオプションを指定します。
 .PP
 \fIclient\fR\fI\fIn\fR\fR\fI_MOUNT_GFARM2FS\fR
 .RS 4
-
 \fBmount\&.gfarm2fs\fR
 コマンドのパスおよび オプションを指定します。
 \fBgfservice\fR
@@ -326,7 +318,6 @@ Sudo コマンドのパスおよびオプションを指定します。
 .PP
 \fIclient\fR\fI\fIn\fR\fR\fI_UMOUNT_GFARM2FS\fR
 .RS 4
-
 \fBumount\&.gfarm2fs\fR
 コマンドのパスおよび オプションを指定します。
 \fBgfservice\fR
@@ -362,15 +353,13 @@ gfarm2\&.confファイルのパスを絶対パスで指定します。 この値
 を実行する際、クライアント ホスト側の処理は root 権限を持たずに行います。
 .RE
 .PP
-\fIclient\fR\fI\fIn\fR\fR\fI_AUTH_TYPE\fR
+\fIclient\fR\fI\fIn\fR\fR\fI_AUTH_TYPES\fR
 .RS 4
-認証タイプ ("sharedsecret", "gsi", "gsi_auth" のいずれか) を指定します。 この変数が定義されていない場合は、gfmd1 上で
-\fBconfig\-gfarm\fR
+認証タイプ ("sharedsecret", "sasl_auth", "sasl", "tls_sharedsecret", "tls_client_certificate", "kerberos_auth", "kerberos", "gsi_auth", または "gsi") を空白区切りの文字列で指定します。 このクライアントホストに共有鍵秘密ファイルをコピーするかどうかを制御するために使用します。
+\fI gfmd1_CONFIG_GFARM_OPTIONS \fR
+に "sharedsecret"ないし "tls_sharedsecret" があれば 特に設定しなくても共有鍵秘密ファイルがコピーされます。 どちらの設定もなければ、gfmd1 上で
+\fB config\-gfarm \-T \fR
 を実行したときの
-\fIAUTH_TYPE\fR
-の値が採用されます。 (変数
-\fIgfmd1_CONFIG_GFARM_OPTIONS\fR
-の値によって、この ときの
-\fIAUTH_TYPE\fR
-の値は変わるので、注意して下さい。)
+\fIAUTH_TYPES\fR
+の値が採用されます。
 .RE

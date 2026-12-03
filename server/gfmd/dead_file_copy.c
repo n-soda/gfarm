@@ -24,6 +24,8 @@
 struct dead_file_copy {
 	struct dead_file_copy *allq_next, *allq_prev;
 	struct dead_file_copy *workq_next, *workq_prev;
+	/* dfc_inumq[] list, protected by dfc_allq.mutex */
+	struct dead_file_copy *inumq_next, **inumq_prevp;
 
 	gfarm_ino_t inum;
 	gfarm_uint64_t igen;
@@ -79,7 +81,9 @@ struct dead_file_copy {
  *		-> dfcstate_finalizing
  *
  *	dfcstate_finalizing
+ *		-> dfcstate_deferred
  *		-> dfcstate_busy
+ *		-> dfcstate_finished ... put back in read_only mode
  *		-> (freed) ... needs giant_lock()
  *
  *	dfcstate_busy
@@ -99,6 +103,91 @@ static struct dfc_allq dfc_allq = {
 	PTHREAD_MUTEX_INITIALIZER,
 	{ &dfc_allq.q, &dfc_allq.q, NULL, NULL }
 };
+
+/*
+ * dead_file_copy entries hashed by the inode number, to find the entries
+ * of an inode without scanning all entries in dfc_allq.
+ * each list is NULL-terminated, and in the order of creation.
+ * protected by dfc_allq.mutex.
+ */
+#define DFC_INUMQ_SIZE	65536	/* must be a power of 2 */
+
+static struct dfc_inumq {
+	struct dead_file_copy *first, **lastp;
+} dfc_inumq[DFC_INUMQ_SIZE];
+
+static struct dfc_inumq *
+dfc_inumq_of(gfarm_ino_t inum)
+{
+	return (&dfc_inumq[inum & (DFC_INUMQ_SIZE - 1)]);
+}
+
+/*
+ * PREREQUISITE: dfc_allq.mutex
+ * LOCKS: nothing
+ * SLEEPS: no
+ */
+static void
+dfc_inumq_insert_tail(struct dead_file_copy *dfc)
+{
+	struct dfc_inumq *q = dfc_inumq_of(dfc->inum);
+
+	if (q->lastp == NULL) /* not used yet */
+		q->lastp = &q->first;
+	dfc->inumq_next = NULL;
+	dfc->inumq_prevp = q->lastp;
+	*q->lastp = dfc;
+	q->lastp = &dfc->inumq_next;
+}
+
+/*
+ * PREREQUISITE: dfc_allq.mutex
+ * LOCKS: nothing
+ * SLEEPS: no
+ */
+static void
+dfc_inumq_remove(struct dead_file_copy *dfc)
+{
+	struct dfc_inumq *q = dfc_inumq_of(dfc->inum);
+
+	if (dfc->inumq_next != NULL)
+		dfc->inumq_next->inumq_prevp = dfc->inumq_prevp;
+	else
+		q->lastp = dfc->inumq_prevp;
+	*dfc->inumq_prevp = dfc->inumq_next;
+}
+
+/*
+ * iterate the entries of the inode `inum', or all entries if `inum' is 0.
+ *
+ * PREREQUISITE: dfc_allq.mutex
+ * LOCKS: nothing
+ * SLEEPS: no
+ */
+static struct dead_file_copy *
+dfc_scan_first(gfarm_ino_t inum)
+{
+	struct dead_file_copy *dfc;
+
+	if (inum != 0)
+		return (dfc_inumq_of(inum)->first);
+	dfc = dfc_allq.q.allq_next;
+	return (dfc != &dfc_allq.q ? dfc : NULL);
+}
+
+/*
+ * PREREQUISITE: dfc_allq.mutex
+ * LOCKS: nothing
+ * SLEEPS: no
+ */
+static struct dead_file_copy *
+dfc_scan_next(struct dead_file_copy *dfc, gfarm_ino_t inum)
+{
+	if (inum != 0)
+		return (dfc->inumq_next);
+	dfc = dfc->allq_next;
+	return (dfc != &dfc_allq.q ? dfc : NULL);
+}
 
 struct dfc_workq {
 	pthread_mutex_t mutex;
@@ -137,6 +226,11 @@ static struct dfc_workq host_busyq = {
 	{ NULL, NULL, &host_busyq.q, &host_busyq.q }
 };
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: dfc_workq::mutex -> dfc->mutex
+ * SLEEPS: no
+ */
 static void
 dfc_workq_enqueue(struct dfc_workq *q, struct dead_file_copy *dfc,
 	enum dead_file_copy_state new_state, const char *diag)
@@ -156,6 +250,11 @@ dfc_workq_enqueue(struct dfc_workq *q, struct dead_file_copy *dfc,
 	gfarm_mutex_unlock(&q->mutex, diag, "unlock");
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: dfc_workq::mutex -> dfc->mutex
+ * SLEEPS: yes (dfc_workq::not_empty, while the queue is empty)
+ */
 static struct dead_file_copy *
 dfc_workq_dequeue(struct dfc_workq *q, enum dead_file_copy_state new_state,
 	const char *diag)
@@ -184,6 +283,45 @@ dfc_workq_dequeue(struct dfc_workq *q, enum dead_file_copy_state new_state,
 	return (dfc);
 }
 
+/*
+ * same as dfc_workq_dequeue(), but returns NULL instead of sleeping,
+ * if the queue is empty.
+ *
+ * PREREQUISITE: nothing
+ * LOCKS: dfc_workq::mutex -> dfc->mutex
+ * SLEEPS: no
+ */
+static struct dead_file_copy *
+dfc_workq_trydequeue(struct dfc_workq *q, enum dead_file_copy_state new_state,
+	const char *diag)
+{
+	struct dead_file_copy *dfc = NULL;
+
+	gfarm_mutex_lock(&q->mutex, diag, "lock");
+
+	if (q->q.workq_next != &q->q) {
+		dfc = q->q.workq_next;
+
+		/* i.e. dfc_workq_remove(q->q.workq_next) */
+		q->q.workq_next = dfc->workq_next;
+		dfc->workq_next->workq_prev = &q->q;
+
+		dfc->workq_next = dfc->workq_prev = NULL; /* to be sure */
+
+		gfarm_mutex_lock(&dfc->mutex, diag, "dfc state");
+		dfc->state = new_state;
+		gfarm_mutex_unlock(&dfc->mutex, diag, "dfc state");
+	}
+
+	gfarm_mutex_unlock(&q->mutex, diag, "unlock");
+	return (dfc);
+}
+
+/*
+ * PREREQUISITE: dfc_workq::mutex
+ * LOCKS: nothing
+ * SLEEPS: no
+ */
 static void
 dfc_workq_remove(struct dead_file_copy *dfc)
 {
@@ -193,7 +331,7 @@ dfc_workq_remove(struct dead_file_copy *dfc)
 
 /*
  * PREREQUISITE: nothing
- * LOCKS: dfc_workq::mutex
+ * LOCKS: dfc_workq::mutex -> dfc->mutex
  * SLEEPS: no
  */
 static void
@@ -203,7 +341,10 @@ dfc_workq_host_remove(struct dfc_workq *q, struct host *host, const char *diag)
 
 	gfarm_mutex_lock(&q->mutex, diag, "lock");
 
-	/* dfc_allq.mutex prevents dfc from being freed */
+	/*
+	 * a dfc on a workq is never freed, and q->mutex prevents it
+	 * from being dequeued
+	 */
 	for (dfc = q->q.workq_next; dfc != &q->q; dfc = next) {
 		next = dfc->workq_next;
 
@@ -222,6 +363,11 @@ dfc_workq_host_remove(struct dfc_workq *q, struct host *host, const char *diag)
 	gfarm_mutex_unlock(&q->mutex, diag, "unlock");
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: dfc->mutex, removal_pendingq.mutex -> dfc->mutex
+ * SLEEPS: no
+ */
 void
 removal_pendingq_enqueue(struct dead_file_copy *dfc)
 {
@@ -246,6 +392,11 @@ removal_pendingq_enqueue(struct dead_file_copy *dfc)
 	dfc_workq_enqueue(&removal_pendingq, dfc, dfcstate_pending, diag);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: removal_pendingq.mutex -> dfc->mutex
+ * SLEEPS: yes (removal_pendingq.not_empty, while the queue is empty)
+ */
 struct dead_file_copy *
 removal_pendingq_dequeue(void)
 {
@@ -255,6 +406,11 @@ removal_pendingq_dequeue(void)
 	    diag));
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: dfc->mutex, removal_finishedq.mutex -> dfc->mutex
+ * SLEEPS: no
+ */
 void
 removal_finishedq_enqueue(struct dead_file_copy *dfc, gfarm_int32_t result)
 {
@@ -264,7 +420,9 @@ removal_finishedq_enqueue(struct dead_file_copy *dfc, gfarm_int32_t result)
 	gfarm_mutex_lock(&dfc->mutex, diag, "dfc state");
 	if (dfc->state != dfcstate_deferred &&
 	    dfc->state != dfcstate_lost &&
-	    dfc->state != dfcstate_in_flight) {
+	    dfc->state != dfcstate_in_flight &&
+	    /* handle_removal_result() puts it back in read_only mode */
+	    dfc->state != dfcstate_finalizing) {
 		gfarm_mutex_unlock(&dfc->mutex, diag, "dfc state");
 		gflog_fatal(GFARM_MSG_1002222, "%s(%lld, %lld, %s): "
 		    "insane state %d", diag,
@@ -279,6 +437,11 @@ removal_finishedq_enqueue(struct dead_file_copy *dfc, gfarm_int32_t result)
 	dfc_workq_enqueue(&removal_finishedq, dfc, dfcstate_finished, diag);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: removal_finishedq.mutex -> dfc->mutex
+ * SLEEPS: yes (removal_finishedq.not_empty, while the queue is empty)
+ */
 static struct dead_file_copy *
 removal_finishedq_dequeue(void)
 {
@@ -288,15 +451,40 @@ removal_finishedq_dequeue(void)
 	    diag));
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: removal_finishedq.mutex -> dfc->mutex
+ * SLEEPS: no
+ */
+static struct dead_file_copy *
+removal_finishedq_trydequeue(void)
+{
+	static const char diag[] = "removal_finishedq_trydequeue";
+
+	return (dfc_workq_trydequeue(&removal_finishedq, dfcstate_finalizing,
+	    diag));
+}
+
 static void dead_file_copy_free(struct dead_file_copy *);
 void host_busyq_enqueue(struct dead_file_copy *);
 
 /*
- * PREREQUISITE: nothing
- * LOCKS: giant_lock
- *  -> (dbq.mutex, dfc_allq.mutex, host_busyq.mutex, host::back_channel_mutex)
- * SLEEPS: yes (giant_lock, dbq.mutex)
- *	but dfc_allq.mutex, host_busyq.mutex and host::back_channel_mutex
+ * the maximum number of removal results handled in one transaction,
+ * i.e. while holding giant_lock once.
+ *
+ * a transaction is synchronized to the journal file and the synchronous
+ * slaves at its end while holding giant_lock, thus, handling the results
+ * one by one is slow, and keeps other requests waiting.
+ * on the other hand, do not hold giant_lock too long.
+ */
+#define REMOVAL_RESULT_BATCH_MAX	32
+
+/*
+ * PREREQUISITE: giant_lock, and not in read_only mode
+ * LOCKS: dfc_allq.mutex -> dfc->mutex, dbq.mutex, abstract_host::mutex,
+ *	host_busyq.mutex -> dfc->mutex, dfc->mutex
+ * SLEEPS: yes (dbq.mutex)
+ *	but dfc_allq.mutex, host_busyq.mutex and abstract_host::mutex
  *	won't be blocked while sleeping.
  */
 static void
@@ -304,17 +492,7 @@ handle_removal_result(struct dead_file_copy *dfc)
 {
 	static const char diag[] = "handle_removal_result";
 
-	/* giant_lock is necessary before calling dead_file_copy_free() */
-	giant_lock();
-
-	/*
-	 * because there is race condition between
-	 * the gfarm_read_only check in removal_finalizer() and here,
-	 * we must re-check gfarm_read_only here
-	 */
-	if (gfarm_read_only_mode()) {
-		removal_finishedq_enqueue(dfc, dfc->result);
-	} else if (dfc->result == GFARM_ERR_NO_ERROR ||
+	if (dfc->result == GFARM_ERR_NO_ERROR ||
 	    dfc->result == GFARM_ERR_NO_SUCH_FILE_OR_DIRECTORY) {
 		dead_file_copy_free(dfc); /* sleeps to wait for dbq.mutex */
 	} else if (host_is_file_removable(dfc->host)) {
@@ -331,10 +509,57 @@ handle_removal_result(struct dead_file_copy *dfc)
 		dfc->state = dfcstate_deferred;
 		gfarm_mutex_unlock(&dfc->mutex, diag, "dfc state");
 	}
+}
+
+/*
+ * handle `dfc' and the results which are already in removal_finishedq
+ * in one transaction.
+ *
+ * PREREQUISITE: nothing
+ * LOCKS: giant_lock
+ *  -> (config_var_mutex, removal_finishedq.mutex -> dfc->mutex,
+ *	and the locks of handle_removal_result())
+ * SLEEPS: yes (giant_lock, dbq.mutex)
+ */
+static void
+handle_removal_results(struct dead_file_copy *dfc)
+{
+	int n = 0, transaction = 0;
+	static const char diag[] = "handle_removal_results";
+
+	/* giant_lock is necessary before calling dead_file_copy_free() */
+	giant_lock();
+
+	/*
+	 * because there is race condition between
+	 * the gfarm_read_only check in removal_finalizer() and here,
+	 * we must re-check gfarm_read_only here
+	 */
+	if (gfarm_read_only_mode()) {
+		removal_finishedq_enqueue(dfc, dfc->result);
+		giant_unlock();
+		return;
+	}
+
+	if (db_begin(diag) == GFARM_ERR_NO_ERROR)
+		transaction = 1;
+	do {
+		handle_removal_result(dfc);
+	} while (++n < REMOVAL_RESULT_BATCH_MAX &&
+	    (dfc = removal_finishedq_trydequeue()) != NULL);
+	if (transaction)
+		db_end(diag);
 
 	giant_unlock();
 }
 
+/*
+ * PREREQUISITE: nothing (thread main)
+ * LOCKS: config_var_mutex, removal_finishedq.mutex -> dfc->mutex,
+ *	and the locks of handle_removal_results()
+ * SLEEPS: yes (gfarm_read_only_disabled_wait(),
+ *	removal_finishedq.not_empty, giant_lock, dbq.mutex)
+ */
 static void *
 removal_finalizer(void *arg)
 {
@@ -350,7 +575,7 @@ removal_finalizer(void *arg)
 	for (;;) {
 		gfarm_read_only_disabled_wait(diag);
 
-		handle_removal_result(removal_finishedq_dequeue());
+		handle_removal_results(removal_finishedq_dequeue());
 	}
 
 	/*NOTREACHED*/
@@ -362,9 +587,8 @@ removal_finalizer(void *arg)
  * check the policy whether it's ok to remove this obsolete replica or not.
  *
  * PREREQUISITE: giant_lock (at least for inode access)
- * LOCKS: maybe dfc_allq.mutex
- * SLEEPS: maybe, but no for now
- *	but dfc_allq.mutex won't be blocked while sleeping.
+ * LOCKS: nothing for now (may lock dfc_allq.mutex in future, see XXX below)
+ * SLEEPS: no for now
  *
  * the caller should check dfc->host is `valid' and `up' and `not busy'
  * before calling this function.
@@ -394,6 +618,11 @@ dead_file_copy_is_removable_default(struct dead_file_copy *dfc)
 int (*dead_file_copy_is_removable)(struct dead_file_copy *) =
 	dead_file_copy_is_removable_default;
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: dfc->mutex, host_busyq.mutex -> dfc->mutex
+ * SLEEPS: no
+ */
 void
 host_busyq_enqueue(struct dead_file_copy *dfc)
 {
@@ -418,12 +647,16 @@ host_busyq_enqueue(struct dead_file_copy *dfc)
 
 /*
  * PREREQUISITE: nothing
- * LOCKS: giant_lock -> host_busyq.mutex -> removal_pendingq.mutex
- * SLEEPS: depends on whether dead_file_copy_is_removable() sleeps or not,
- *	but host_busyq.mutex and removal_pendingq.mutex
- *	won't be blocked while sleeping.
+ * LOCKS: giant_lock -> (config_var_mutex,
+ *	host_busyq.mutex -> (abstract_host::mutex, dfc->mutex,
+ *	removal_pendingq.mutex -> dfc->mutex,
+ *	and the locks of host_disconnect_request() via host_check_busy()))
+ * SLEEPS: yes (giant_lock), but no other lock is held while waiting for it.
+ *	dead_file_copy_is_removable() is called while holding
+ *	host_busyq.mutex, thus it must not sleep here.
  *
- * dead_file_copy_is_removable() needs giant_lock, and may sleep.
+ * dead_file_copy_is_removable() needs giant_lock.
+ * the default implementation doesn't sleep, but a private extension may.
  *
  * this function is called via callout.
  */
@@ -446,7 +679,10 @@ dead_file_copy_host_busyq_scan(void)
 
 	now = time(NULL);
 
-	/* dfc_allq.mutex prevents dfc from being freed */
+	/*
+	 * a dfc on host_busyq is never freed, and host_busyq.mutex
+	 * prevents it from being dequeued
+	 */
 	for (dfc = host_busyq.q.workq_next; dfc != &host_busyq.q; dfc = next) {
 		next = dfc->workq_next;
 
@@ -491,7 +727,14 @@ dead_file_copy_host_busyq_scan(void)
 
 static void host_busyq_scanner_schedule(void);
 
-/* this function is called via callout */
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: the locks of dead_file_copy_host_busyq_scan(),
+ *	callout_module.mutex
+ * SLEEPS: yes (giant_lock), but no other lock is held while waiting for it.
+ *
+ * this function is called via callout
+ */
 static void *
 host_busyq_scanner(void *arg)
 {
@@ -509,6 +752,11 @@ host_busyq_scanner(void *arg)
 
 static struct callout *host_busyq_scanner_callout;
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: callout_module.mutex
+ * SLEEPS: no
+ */
 static void
 host_busyq_scanner_schedule(void)
 {
@@ -537,10 +785,6 @@ host_busyq_scanner_init(void)
  * PREREQUISITE: giant_lock
  * LOCKS: dfc_allq.mutex
  * SLEEPS: no
- *
- * XXX
- * this assumes that the number of dead file copies is small enough,
- * otherwise this is too slow.
  */
 static struct dead_file_copy *
 dead_file_copy_lookup(gfarm_ino_t inum, gfarm_uint64_t igen, struct host *host,
@@ -552,8 +796,8 @@ dead_file_copy_lookup(gfarm_ino_t inum, gfarm_uint64_t igen, struct host *host,
 	gfarm_mutex_lock(&dfc_allq.mutex, diag, "lock");
 
 	/* giant_lock prevents dfc from being freed */
-	for (dfc = dfc_allq.q.allq_next; dfc != &dfc_allq.q;
-	     dfc = dfc->allq_next) {
+	for (dfc = dfc_inumq_of(inum)->first; dfc != NULL;
+	     dfc = dfc->inumq_next) {
 		/*
 		 * dfc->mutex lock is not necessary,
 		 * because dfc->inum, dfc->igen and dfc->host are constant
@@ -581,12 +825,16 @@ static unsigned long long remove_scan_total_calls = 0;
 
 /*
  * PREREQUISITE: giant_lock
- * LOCKS: dfc_allq.mutex, removal_pendingq.mutex
- * SLEEPS: maybe,
+ * LOCKS: dfc_allq.mutex -> (dfc->mutex, abstract_host::mutex),
+ *	removal_finishedq.mutex -> dfc->mutex,
+ *	removal_pendingq.mutex -> dfc->mutex, abstract_host::mutex,
+ *	and the locks of host_disconnect_request() via host_check_busy()
+ * SLEEPS: maybe (if dead_file_copy_is_removable() sleeps),
  *	but dfc_allq.mutex and removal_pendingq.mutex
  *	won't be blocked while sleeping.
  *
- * dead_file_copy_is_removable() needs giant_lock, and may sleep.
+ * dead_file_copy_is_removable() needs giant_lock.
+ * the default implementation doesn't sleep, but a private extension may.
  */
 static long long
 dead_file_copy_scan_deferred(gfarm_ino_t inum, struct host *host,
@@ -605,9 +853,14 @@ dead_file_copy_scan_deferred(gfarm_ino_t inum, struct host *host,
 
 	gfarm_mutex_lock(&dfc_allq.mutex, diag, "lock");
 
-	/* giant_lock prevents dfc from being freed */
-	for (dfc = dfc_allq.q.allq_next; dfc != &dfc_allq.q;
-	     dfc = dfc->allq_next) {
+	/*
+	 * giant_lock prevents dfc from being freed.
+	 * if inum is not 0, only the entries of the inode are scanned,
+	 * i.e. lost entries and entries on invalid hosts of other inodes
+	 * are left to other scans.
+	 */
+	for (dfc = dfc_scan_first(inum); dfc != NULL;
+	     dfc = dfc_scan_next(dfc, inum)) {
 
 		++scan_count;
 		gfarm_mutex_lock(&dfc->mutex, diag, "dfc state");
@@ -717,8 +970,11 @@ transparent_filter(struct dead_file_copy *dfc,
 
 /*
  * PREREQUISITE: giant_lock
- * LOCKS: dfc_allq.mutex, removal_pendingq.mutex
- * SLEEPS: maybe,
+ * LOCKS: dfc_allq.mutex -> (dfc->mutex, abstract_host::mutex),
+ *	removal_finishedq.mutex -> dfc->mutex,
+ *	removal_pendingq.mutex -> dfc->mutex, abstract_host::mutex,
+ *	and the locks of host_disconnect_request() via host_check_busy()
+ * SLEEPS: maybe (if dead_file_copy_is_removable() sleeps),
  *	but dfc_allq.mutex and removal_pendingq.mutex
  *	won't be blocked while sleeping.
  */
@@ -735,7 +991,7 @@ dead_file_copy_scan_deferred_all_run(void)
 
 /*
  * PREREQUISITE: nothing
- * LOCKS: removal_pendingq.mutex, host_busyq.mutex
+ * LOCKS: removal_pendingq.mutex -> dfc->mutex
  * SLEEPS: no
  */
 void
@@ -757,8 +1013,11 @@ dead_file_copy_host_becomes_down(struct host *host)
 
 /*
  * PREREQUISITE: giant_lock
- * LOCKS: dfc_allq.mutex, removal_pendingq.mutex
- * SLEEPS: maybe,
+ * LOCKS: dfc_allq.mutex -> (dfc->mutex, abstract_host::mutex),
+ *	removal_finishedq.mutex -> dfc->mutex,
+ *	removal_pendingq.mutex -> dfc->mutex, abstract_host::mutex,
+ *	and the locks of host_disconnect_request() via host_check_busy()
+ * SLEEPS: maybe (if dead_file_copy_is_removable() sleeps),
  *	but dfc_allq.mutex and removal_pendingq.mutex
  *	won't be blocked while sleeping.
  */
@@ -787,11 +1046,12 @@ dead_file_copy_host_becomes_up_run(struct host *host)
 
 /*
  * PREREQUISITE: giant_lock
- * LOCKS: dfc_allq.mutex, removal_pendingq.mutex, removal_finishedq.mutex,
- *	host_busyq.mutex, dbq.mutex
+ * LOCKS: removal_pendingq.mutex -> dfc->mutex,
+ *	removal_finishedq.mutex -> dfc->mutex,
+ *	dfc_allq.mutex -> dfc->mutex, dbq.mutex
  * SLEEPS: yes (dbq.mutex),
- *	but dfc_allq.mutex, removal_pendingq.mutex, removal_pendingq.mutex
- *	and host_busyq.mutex won't be blocked while sleeping.
+ *	but dfc_allq.mutex, removal_pendingq.mutex and removal_finishedq.mutex
+ *	won't be blocked while sleeping.
  */
 void
 dead_file_copy_host_removed(struct host *host)
@@ -853,14 +1113,13 @@ inode_and_host_filter(struct dead_file_copy *dfc,
 
 /*
  * PREREQUISITE: giant_lock
- * LOCKS: dfc_allq.mutex, removal_pendingq.mutex
- * SLEEPS: maybe,
+ * LOCKS: dfc_allq.mutex -> (dfc->mutex, abstract_host::mutex),
+ *	removal_finishedq.mutex -> dfc->mutex,
+ *	removal_pendingq.mutex -> dfc->mutex, abstract_host::mutex,
+ *	and the locks of host_disconnect_request() via host_check_busy()
+ * SLEEPS: maybe (if dead_file_copy_is_removable() sleeps),
  *	but dfc_allq.mutex and removal_pendingq.mutex
  *	won't be blocked while sleeping.
- *
- * XXX
- * this assumes that the number of dead file copies is small enough,
- * otherwise this is too slow.
  */
 static long long
 dead_file_copy_replica_status_changed_run(gfarm_ino_t inum, struct host *host)
@@ -880,14 +1139,13 @@ inode_filter(struct dead_file_copy *dfc,
 
 /*
  * PREREQUISITE: giant_lock
- * LOCKS: dfc_allq.mutex, removal_pendingq.mutex
- * SLEEPS: maybe,
+ * LOCKS: dfc_allq.mutex -> (dfc->mutex, abstract_host::mutex),
+ *	removal_finishedq.mutex -> dfc->mutex,
+ *	removal_pendingq.mutex -> dfc->mutex, abstract_host::mutex,
+ *	and the locks of host_disconnect_request() via host_check_busy()
+ * SLEEPS: maybe (if dead_file_copy_is_removable() sleeps),
  *	but dfc_allq.mutex and removal_pendingq.mutex
  *	won't be blocked while sleeping.
- *
- * XXX
- * this assumes that the number of dead file copies is small enough,
- * otherwise this is too slow.
  */
 static long long
 dead_file_copy_inode_status_changed_run(gfarm_ino_t inum)
@@ -916,6 +1174,11 @@ static const char dead_file_copy_scan_diag[] = "dead_file_copy_scan";
 static const char dead_file_copy_scan_requested_diag[] =
 	"dead_file_copy_scan_requested";
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: dead_file_copy_scan.mutex
+ * SLEEPS: no
+ */
 void
 dead_file_copy_scan_deferred_all(void)
 {
@@ -937,6 +1200,11 @@ dead_file_copy_scan_deferred_all(void)
 	    diag, dead_file_copy_scan_diag);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: dead_file_copy_scan.mutex
+ * SLEEPS: no
+ */
 void
 dead_file_copy_host_becomes_up(struct host *host)
 {
@@ -964,6 +1232,11 @@ dead_file_copy_host_becomes_up(struct host *host)
 	    diag, dead_file_copy_scan_diag);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: dead_file_copy_scan.mutex
+ * SLEEPS: no
+ */
 void
 dead_file_copy_replica_status_changed(gfarm_ino_t inum, struct host *host)
 {
@@ -995,6 +1268,11 @@ dead_file_copy_replica_status_changed(gfarm_ino_t inum, struct host *host)
 	    diag, dead_file_copy_scan_diag);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: dead_file_copy_scan.mutex
+ * SLEEPS: no
+ */
 void
 dead_file_copy_inode_status_changed(gfarm_ino_t inum)
 {
@@ -1022,6 +1300,16 @@ dead_file_copy_inode_status_changed(gfarm_ino_t inum)
 	    diag, dead_file_copy_scan_diag);
 }
 
+/*
+ * PREREQUISITE: nothing (thread main)
+ * LOCKS: dead_file_copy_scan.mutex,
+ *	giant_lock -> (config_var_mutex,
+ *	the locks of dead_file_copy_scan_deferred()),
+ *	config_var_mutex
+ * SLEEPS: yes (dead_file_copy_scan.requested, giant_lock,
+ *	gfarm_read_only_disabled_wait(), gfarm_nanosleep()),
+ *	but no lock is held while waiting for them.
+ */
 static void *
 dead_file_copy_scanner(void *arg)
 {
@@ -1111,7 +1399,13 @@ dead_file_copy_scanner(void *arg)
 }
 
 
-/* used for deferred -> kept: prevent dfc from moved to removal_pendingq */
+/*
+ * used for deferred -> kept: prevent dfc from moved to removal_pendingq
+ *
+ * PREREQUISITE: giant_lock (to prevent the deferred dfc from being freed)
+ * LOCKS: dfc->mutex
+ * SLEEPS: no
+ */
 void
 dead_file_copy_mark_kept(struct dead_file_copy *dfc)
 {
@@ -1132,7 +1426,13 @@ dead_file_copy_mark_kept(struct dead_file_copy *dfc)
 	gfarm_mutex_unlock(&dfc->mutex, diag, "dfc state");
 }
 
-/* used for kept -> deferred: make dfc movable to removal_pendingq */
+/*
+ * used for kept -> deferred: make dfc movable to removal_pendingq
+ *
+ * PREREQUISITE: nothing
+ * LOCKS: dfc->mutex
+ * SLEEPS: no
+ */
 void
 dead_file_copy_mark_deferred(struct dead_file_copy *dfc)
 {
@@ -1153,7 +1453,13 @@ dead_file_copy_mark_deferred(struct dead_file_copy *dfc)
 	gfarm_mutex_unlock(&dfc->mutex, diag, "dfc state");
 }
 
-/* used for kept/deferred -> lost: move dfc to removal_finishedq */
+/*
+ * used for kept/deferred -> lost: move dfc to removal_finishedq
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: dfc_allq.mutex, dfc->mutex, dead_file_copy_scan.mutex
+ * SLEEPS: no
+ */
 gfarm_error_t
 dead_file_copy_mark_lost(
 	gfarm_ino_t inum, gfarm_uint64_t igen, struct host *host)
@@ -1165,9 +1471,9 @@ dead_file_copy_mark_lost(
 	if (dfc == NULL) {
 		gflog_notice(GFARM_MSG_1004319, "%s(%lld, %lld, %s): "
 		    "not found", diag,
-		    (unsigned long long)dfc->inum,
-		    (unsigned long long)dfc->igen,
-		    host_name(dfc->host));
+		    (unsigned long long)inum,
+		    (unsigned long long)igen,
+		    host_name(host));
 		return (GFARM_ERR_NO_SUCH_OBJECT);
 	}
 
@@ -1184,17 +1490,16 @@ dead_file_copy_mark_lost(
 	}
 	dfc->state = dfcstate_lost;
 	gfarm_mutex_unlock(&dfc->mutex, diag, "dfc state");
+
+	/* move dfc to removal_finishedq by dead_file_copy_scanner() */
+	dead_file_copy_inode_status_changed(inum);
 	return (GFARM_ERR_NO_ERROR);
 }
 
 /*
  * PREREQUISITE: nothing
- * LOCKS: dfc_allq.mutex, host::back_channel_mutex
+ * LOCKS: dfc_allq.mutex -> abstract_host::mutex
  * SLEEPS: no
- *
- * XXX
- * this assumes that the number of dead file copies is small enough,
- * otherwise this is too slow.
  */
 int
 dead_file_copy_count_by_inode(gfarm_ino_t inum, gfarm_uint64_t igen,
@@ -1207,8 +1512,8 @@ dead_file_copy_count_by_inode(gfarm_ino_t inum, gfarm_uint64_t igen,
 	gfarm_mutex_lock(&dfc_allq.mutex, diag, "lock");
 
 	/* dfc_allq.mutex prevents dfc from being freed */
-	for (dfc = dfc_allq.q.allq_next; dfc != &dfc_allq.q;
-	     dfc = dfc->allq_next) {
+	for (dfc = dfc_inumq_of(inum)->first; dfc != NULL;
+	     dfc = dfc->inumq_next) {
 
 		/* dfc->igen == igen case is handled by an invalid file_copy */
 		if (dfc->inum == inum && dfc->igen != igen &&
@@ -1223,12 +1528,8 @@ dead_file_copy_count_by_inode(gfarm_ino_t inum, gfarm_uint64_t igen,
 
 /*
  * PREREQUISITE: nothing
- * LOCKS: dfc_allq.mutex, host::back_channel_mutex
+ * LOCKS: dfc_allq.mutex -> abstract_host::mutex
  * SLEEPS: no
- *
- * XXX
- * this assumes that the number of dead file copies is small enough,
- * otherwise this is too slow.
  */
 gfarm_error_t
 dead_file_copy_info_by_inode(gfarm_ino_t inum, gfarm_uint64_t igen, int up_only,
@@ -1244,8 +1545,8 @@ dead_file_copy_info_by_inode(gfarm_ino_t inum, gfarm_uint64_t igen, int up_only,
 	gfarm_mutex_lock(&dfc_allq.mutex, diag, "lock");
 
 	/* dfc_allq.mutex prevents dfc from being freed */
-	for (dfc = dfc_allq.q.allq_next; dfc != &dfc_allq.q;
-	     dfc = dfc->allq_next) {
+	for (dfc = dfc_inumq_of(inum)->first; dfc != NULL;
+	     dfc = dfc->inumq_next) {
 		if (i >= n)
 			break;
 
@@ -1293,10 +1594,6 @@ dead_file_copy_info_by_inode(gfarm_ino_t inum, gfarm_uint64_t igen, int up_only,
  * PREREQUISITE: giant_lock
  * LOCKS: dfc_allq.mutex
  * SLEEPS: no
- *
- * XXX
- * this assumes that the number of dead file copies is small enough,
- * otherwise this is too slow.
  */
 int
 dead_file_copy_existing(gfarm_ino_t inum, gfarm_uint64_t igen,
@@ -1359,6 +1656,7 @@ dead_file_copy_alloc(gfarm_ino_t inum, gfarm_uint64_t igen, struct host *host)
 	dfc->allq_prev = dfc_allq.q.allq_prev;
 	dfc_allq.q.allq_prev->allq_next = dfc;
 	dfc_allq.q.allq_prev = dfc;
+	dfc_inumq_insert_tail(dfc);
 	gfarm_mutex_unlock(&dfc_allq.mutex, diag, "unlock");
 
 	return (dfc);
@@ -1397,7 +1695,7 @@ dead_file_copy_new(gfarm_ino_t inum, gfarm_uint64_t igen, struct host *host)
 
 /*
  * PREREQUISITE: giant_lock
- * LOCKS: dfc_allq.mutex, dbq.mutex
+ * LOCKS: dfc_allq.mutex -> dfc->mutex, dbq.mutex
  * SLEEPS: yes (dbq.mutex)
  *	but dfc_allq.mutex won't be blocked while sleeping.
  *
@@ -1432,6 +1730,7 @@ dead_file_copy_free(struct dead_file_copy *dfc)
 
 	dfc->allq_next->allq_prev = dfc->allq_prev;
 	dfc->allq_prev->allq_next = dfc->allq_next;
+	dfc_inumq_remove(dfc);
 	gfarm_mutex_unlock(&dfc_allq.mutex, diag, "allq unlock");
 
 	e = db_deadfilecopy_remove(dfc->inum, dfc->igen, host_name(dfc->host));
@@ -1458,7 +1757,14 @@ dead_file_copy_free(struct dead_file_copy *dfc)
 	free(dfc);
 }
 
-/* The memory owner of `hostname' is changed to dead_file_copy.c */
+/*
+ * The memory owner of `hostname' is changed to dead_file_copy.c
+ *
+ * PREREQUISITE: giant_lock (or boot time), db_access_mutex
+ *	(called back from db_deadfilecopy_load())
+ * LOCKS: abstract_host::mutex, dfc_allq.mutex
+ * SLEEPS: no
+ */
 void
 dead_file_copy_add_one(void *closure,
 	gfarm_ino_t inum, gfarm_uint64_t igen, char *hostname)
@@ -1489,6 +1795,12 @@ dead_file_copy_add_one(void *closure,
 	inode_dead_file_copy_added(inum, igen, host);
 }
 
+/*
+ * PREREQUISITE: giant_lock (or boot time)
+ * LOCKS: db_access_mutex -> (abstract_host::mutex, dfc_allq.mutex),
+ *	callout_module.mutex
+ * SLEEPS: yes (db_access_mutex and backend DB access)
+ */
 void
 dead_file_copy_init_load(void)
 {

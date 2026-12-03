@@ -1,3 +1,164 @@
+Release note for Gfarm 2.8.12
+=============================
+
+[2026.11.10]
+
+Updated feature
+* gfmd - prevent two gfmd processes from running with the same journal
+  directory, e.g. when "restart" of the init script is run twice in
+  parallel
+* gfmd - speed up the lookup of dead file copies by inode number.  For
+  example, the "directory check" phase of the spool check of gfsd is
+  much faster when there are many replicas to be removed [#1065]
+* libgfarm - file open and close are no longer blocked while another
+  thread is searching for a file system node [#1277]
+
+Bug fix
+* slave gfmd - writes its own journal records at startup, then cannot
+  connect to the master gfmd and exits, if the admin user has been
+  removed from the gfarmadm group [#1036]
+* slave gfmd - may be regarded as expired by the master gfmd and exit,
+  when it reconnects in the middle of a transaction, and may log many
+  "abandon invalid journal" messages after reconnection
+* slave gfmd - may abandon journal records, then be regarded as expired
+  and exit, when a transaction is empty
+* gfmd - the first sync thread spins forever when a slave is switched
+  from asynchronous back to synchronous replication [#1284]
+* gfmd - two threads may send journal records to the same slave
+  concurrently when the replication type of the slave is changed
+  [#1286]
+* gfmd - journal records may not be sent to an asynchronous slave until
+  the metadata servers are updated again, due to a lost wakeup
+* gfmd - a slave promoted to the master may not accept connections
+  from clients, due to a lost wakeup
+* gfmd - all metadata operations are blocked for
+  directory_quota_check_retry_interval (60 seconds by default) when the
+  directory quota check is retried [#1258]
+* gfmd - possible deadlocks at gfmd failover, at authentication, and
+  at the change of the replication type, when the thread pool queue is
+  full
+* gfmd - fix data races that may cause a crash, e.g. when a connection
+  is switched to a gfmd channel or a back channel [#1280], at
+  shutdown, and at the disconnection of gfsd
+* gfmd - a connection switched to a back channel or a gfmd channel may
+  not be freed, due to an unbalanced reference count
+* gfmd - may crash due to NULL pointer access when gfsd reports a lost
+  replica which is being removed, if the state is inconsistent
+* gfmd.service - stopping gfmd-slave.service and starting gfmd.service
+  run in parallel, and the new gfmd may be killed 5 minutes later,
+  introduced in the version 2.8.11
+* libgfarm - a connection error to gfsd, e.g. a timeout from a hung
+  gfsd, causes an unnecessary gfmd failover and the reopen of all
+  opened files [#1291]
+* libgfarm - report the reason instead of "bad file descriptor" for a
+  file which a gfmd failover failed to reopen, and do not write to such
+  a file
+* libgfarm - fix a deadlock and races in the connection cache, and a
+  self deadlock of the scheduler on a gfsd error [#1088]
+* libgfarm - a gfsd connection being used by the scheduler may be used
+  by another thread at the same time
+* gfarm2.conf(5) - the default of metadb_server_slave_max_size is 16,
+  not 32
+* build with --enable-linuxkernel fails [#1068]
+
+Release note for Gfarm 2.8.11
+=============================
+
+[2026.10.21]
+
+Documentation
+* INSTALL-manual and SETUP-manual - fix the procedures, describe how
+  to use TLS communication, and use FUSE3
+
+New configuration directive
+* spool_server_replicator_max - maximum number of child processes that
+  gfsd creates for file replication.  The default is 512.  0 means
+  unlimited.
+
+Updated feature
+* support RHEL 10 derivatives (e.g. Rocky Linux 10), openSUSE 16,
+  Fedora 44, and Debian 13
+* gfsd - improve the performance of file replication when the
+  connection between gfsd is encrypted by TLS [#1199]
+* libgfarm - directory operations (gfs_readdir(), gfs_seekdir(),
+  gfs_telldir()) are thread-safe
+* gfarm-prun, gfarm-pcp - return the exit status of a failed remote
+  process
+* config-gfarm - use pkg-config and initdb to detect PostgreSQL on
+  RHEL 10 derivatives
+* config-gfarm - support custom gfsd service names in unconfig
+* improve log messages to debug "bad file descriptor" errors [#1099]
+* replica check - log the number of files that cannot be fixed for each
+  reason at the end of each replica check [#1114]
+* gfarm.spec - restart gfmd and gfsd at upgrade, and stop and disable
+  them at removal of the RPM packages on systemd.  Also create the
+  _gfarmmd user in the gfarm-server package
+
+Bug fix
+* GSI server authentication does not work with newer OpenSSL
+  (e.g. OpenSSL on Ubuntu 22.04) [#1156]
+* gfsd - "bad record mac" error may be logged in file replication when
+  the connection between gfsd is encrypted by TLS, although the replica
+  is created successfully [#1199]
+* replica check - a new replica may be created before
+  replica_check_host_down_thresh passes when source and replica hosts
+  are on different networks, introduced in the version 2.8.9 [#1203]
+* client may fail with "bad file descriptor" or GFARM_ERR_GFMD_FAILED_OVER
+  error at gfmd failover [#1099]
+* gfsd - client may not be able to complete failover, and may keep
+  failing with GFARM_ERR_GFMD_FAILED_OVER error, when gfsd reconnects
+  to gfmd during gfmd failover
+* gfmd - may crash due to NULL pointer access in the journal store
+  thread when gfmd is shutting down
+* gfmd - may crash due to use-after-free when the connection to gfsd
+  is lost while gfsd is closing a file opened for writing
+* gfm_stat_cksum() - fix memory leak when reading the gfarm2fs.cksum
+  extended attribute of a directory via gfarm2fs
+* gfservice - fix unconfig handling and systemd/SysVinit detection
+* gfservice - copy _gfarmfs shared keys to both gfmd and gfsd hosts
+* config-gfarm - fix typo "matadata" in the interactive prompt
+* fix compiler warnings with gcc 16
+* client may read or write a wrong file after gfmd failover fails
+  halfway, since a stale file descriptor may be used
+* gfmd - writing to an existing replica may fail with "no space" error
+  just after gfmd failover, before gfsd reports its status
+* gfmd - may crash due to use-after-free of the database connection by
+  the journal store thread when gfmd is shutting down
+* "systemctl stop gfmd" does not stop gfmd started by gfmd-slave.service,
+  e.g. the old master metadata server after failover.  Now
+  gfmd.service and gfmd-slave.service conflict with each other, and
+  unconfig-gfarm.sh and gfdump.postgresql -r stop both
+* libgfarm - possible deadlock in rename and link when a symbolic link
+  points to another metadata server
+* fix memory leaks in gfmd (gfuser -A), libgfarm (at gfmd failover),
+  and gfsched (-S and -O options)
+* fix missing dependencies on header files in Makefiles
+
+Release note for Gfarm 2.8.10
+=============================
+
+[2026.6.17]
+
+Documentation
+* Automount
+
+Updated feature
+* support Ubuntu 26.04
+
+Bug fix
+* gfpcopy, gfprep - fix warnings of thread sanitizer [#1193]
+
+Release note for Gfarm 2.8.9
+============================
+
+[2026.4.1]
+
+Updated feature
+* improve the replica scheduling to create replicas from the nearest
+  possible server and avoid long-distance transfers
+* config-gfarm - -a option can be specified multiple times.  If not
+  specified, all available authentication methods are enabled.
+
 Release note for Gfarm 2.8.8
 ============================
 
@@ -6,7 +167,7 @@ Release note for Gfarm 2.8.8
 Documentation
 * update INSTALL and SETUP manuals
 
-Update feature
+Updated feature
 * gfptar - support Gfarm URL
 * improve the comparison of SASL mechanisms
 

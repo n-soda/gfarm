@@ -1,6 +1,6 @@
 <html>
 <head>
-<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+<meta charset="UTF-8">
 <title>config-gfarm</title>
 <meta name="generator" content="DocBook XSL Stylesheets Vsnapshot">
 </head>
@@ -99,8 +99,8 @@ postgresql version           [-V]: 9.2
 postgresql XML supported     [-X]: no
 metadata replication         [-r]: no
 metaserver hostname          [-h]: host1.example.org
-matadata admin user          [-A]: miles
-matadata admin dn            [-D]:
+metadata admin user          [-A]: miles
+metadata admin dn            [-D]:
 portmaster port              [-p]: 10602
 gfmd port                    [-m]: 601
 auth type                    [-a]: sharedsecret
@@ -300,8 +300,8 @@ The default value is 10601 in case of the private mode, 601 otherwise.
 <dt><span class="term"><code class="option">-a</code> <em class="parameter"><code>method</code></em></span></dt>
 <dd><p>
 Specify an authentication method.
-It currently recognizes "sharedsecret" or "gsi".
-The default is "sharedsecret".
+If this option is not specified, all available authentication methods are enabled.
+This option can be specified multiple times.
 </p></dd>
 <dt><span class="term"><code class="option">--help</code></span></dt>
 <dd><p>

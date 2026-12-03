@@ -262,6 +262,11 @@ file_copy_is_being_removed(struct file_copy *file_copy)
 	return (FILE_COPY_IS_BEING_REMOVED(file_copy));
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: total_num_inodes_mutex
+ * SLEEPS: no
+ */
 gfarm_uint64_t
 inode_total_num(void)
 {
@@ -788,7 +793,7 @@ inode_activity_free_try(struct inode *inode)
 	    ia->u.f.rstate == NULL) {
 		/* sanity check */
 		if (ia->u.f.writers != 0 || ia->u.f.spool_writers != 0) {
-			gflog_warning(GFARM_MSG_UNFIXED,
+			gflog_warning(GFARM_MSG_1005742,
 			    "inode_activity_free_try: "
 			    "unexpected behavior in inode(%lld:%lld): "
 			    "writers=%d, spool_writers=%d",
@@ -812,6 +817,11 @@ inode_free_list_init(void)
 	inode_free_list_initialized = 1;
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: total_num_inodes_mutex
+ * SLEEPS: no
+ */
 struct inode *
 inode_alloc_num(gfarm_ino_t inum)
 {
@@ -899,6 +909,11 @@ inode_alloc(void)
 		return (inode_alloc_num(inode_free_index));
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: total_num_inodes_mutex
+ * SLEEPS: no
+ */
 static void
 inode_clear(struct inode *inode)
 {
@@ -967,7 +982,6 @@ inode_tdirset_check(struct inode *inode, struct dirset *tdirset,
 		gflog_notice(GFARM_MSG_1004666,
 		    "%s: inode %lld: unknown dirset, scheduling quota_check",
 		    diag, (long long)inode_get_number(inode));
-		gfarm_log_backtrace_symbols();
 		dirquota_check_schedule();
 	}
 }
@@ -1032,6 +1046,28 @@ static struct gflog_reduced_state rep_fixed_state =
  * and being_removed[] but they may be abled to be used later.
  *
  * srcs[] must be different from existing[].
+ *
+ * 1. divide scope[] except existing[] into a set of candidates from the same
+ *  network as existing[] (targets_near[]) and a set of candidates from
+ *  a different network as existing[] (targets_far[])
+ * 2. sort srcs[] by network to find a node on the same network quickly
+ * 3. create replicas for targets_near[]
+ * 4. if there are not enough, create replicas for targets_far[]
+ */
+static void
+rep_fail_set(int *rep_failp, int reason)
+{
+	if (rep_failp != NULL)
+		*rep_failp |= reason;
+}
+
+/*
+ * rep_failp may be NULL, otherwise INODE_REP_FAIL_* are OR-ed into it
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex,
+ *	the locks of file_replicating_new() and inode_replication_request()
+ * SLEEPS: yes (see inode_replication_request())
  */
 gfarm_error_t
 inode_schedule_replication_within_scope(
@@ -1040,7 +1076,7 @@ inode_schedule_replication_within_scope(
 	int *n_scopep, struct hostset *scope,
 	int *n_existingp, struct hostset *existing, gfarm_time_t grace,
 	int *n_being_removedp, struct hostset *being_removed, const char *diag,
-	int *req_ok_nump)
+	int *req_ok_nump, int *rep_failp)
 {
 	gfarm_error_t e, save_e = GFARM_ERR_NO_ERROR;
 	struct host **targets_near, **targets_far, *src, *dst;
@@ -1067,6 +1103,7 @@ inode_schedule_replication_within_scope(
 		    (long long)inode_get_gen(inode),
 		    n_desired, *n_scopep, *n_existingp, *n_being_removedp,
 		    gfarm_error_string(e));
+		rep_fail_set(rep_failp, INODE_REP_FAIL_UNSCHEDULABLE);
 		return (e);
 	}
 
@@ -1090,6 +1127,7 @@ inode_schedule_replication_within_scope(
 			    n_desired, *n_scopep, *n_existingp,
 			    *n_being_removedp, n_valid, n_targets);
 			save_e = GFARM_ERR_FILE_BUSY; /* retry */
+			rep_fail_set(rep_failp, INODE_REP_FAIL_REMOVING);
 		} else {
 			gflog_reduced_info(GFARM_MSG_1005097,
 			    &rep_unsatisfied_state, "%s: inode %lld:%lld: "
@@ -1100,13 +1138,14 @@ inode_schedule_replication_within_scope(
 			    (long long)inode_get_gen(inode),
 			    n_desired, *n_scopep, *n_existingp,
 			    *n_being_removedp, n_valid, n_targets);
+			rep_fail_set(rep_failp, INODE_REP_FAIL_UNSATISFIED);
 		}
 	}
 	/* but, retry is unnecessary when n_desired is too large */
 
 	e = host_sort_by_network(n_srcs, srcs, &net_index, &n_net_index);
 	if (e != GFARM_ERR_NO_ERROR) {
-		gflog_debug(GFARM_MSG_UNFIXED,
+		gflog_debug(GFARM_MSG_1005743,
 			"inode_schedule_replication_within_scope:"
 			"host sort failed");
 		return (e);
@@ -1144,6 +1183,7 @@ inode_schedule_replication_within_scope(
 			    user_tenant_name(inode_get_user(inode)),
 			    host_name(dst),
 			    gfarm_error_string(e));
+			rep_fail_set(rep_failp, INODE_REP_FAIL_QUOTA_EXCEEDED);
 			save_e = e;
 			break;
 		} else if (e != GFARM_ERR_NO_ERROR) {
@@ -1156,6 +1196,7 @@ inode_schedule_replication_within_scope(
 			    user_tenant_name(inode_get_user(inode)),
 			    host_name(dst),
 			    gfarm_error_string(e));
+			rep_fail_set(rep_failp, INODE_REP_FAIL_REQUEST_FAILED);
 
 			/* prefer GFARM_ERR_NO_MEMORY to the first error */
 			if (save_e == GFARM_ERR_NO_ERROR ||
@@ -1164,6 +1205,7 @@ inode_schedule_replication_within_scope(
 		} else if ((e = inode_replication_request(inode, fr,
 		    diag)) != GFARM_ERR_NO_ERROR) {
 			/* this case, inode_replication_request() may sleep */
+			rep_fail_set(rep_failp, INODE_REP_FAIL_REQUEST_FAILED);
 
 			/* prefer GFARM_ERR_NO_MEMORY to the first error */
 			if (save_e == GFARM_ERR_NO_ERROR ||
@@ -1189,7 +1231,8 @@ inode_schedule_replication_within_scope(
 	if (busy) /* retry immediately in replica_check */
 		return (GFARM_ERR_RESOURCE_TEMPORARILY_UNAVAILABLE);
 
-	if (shortage > n_success)
+	if (shortage > n_success) {
+		rep_fail_set(rep_failp, INODE_REP_FAIL_FEWER);
 		gflog_reduced_notice(GFARM_MSG_1003694, &rep_fewer_state,
 		    "%s: %lld:%lld:%s: fewer replicas, "
 		    "increase=%d/before=%d/desire=%d", diag,
@@ -1197,7 +1240,7 @@ inode_schedule_replication_within_scope(
 		    (long long)inode_get_gen(inode),
 		    user_tenant_name(inode_get_user(inode)),
 		    n_success, n_valid, n_desired);
-	else
+	} else
 		gflog_reduced_debug(GFARM_MSG_1003695, &rep_fixed_state,
 		    "%s: %lld:%lld:%s: will be fixed, increase=%d/desire=%d",
 		    diag, (long long)inode_get_number(inode),
@@ -1213,6 +1256,11 @@ inode_schedule_replication_within_scope(
  * and being_removed[] but they may be abled to be used later.
  *
  * srcs[] must be different from existing[].
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex,
+ *	the locks of file_replicating_new() and inode_replication_request()
+ * SLEEPS: yes (see inode_replication_request())
  */
 static gfarm_error_t
 inode_schedule_replication_from_all(
@@ -1220,7 +1268,7 @@ inode_schedule_replication_from_all(
 	int n_srcs, struct host **srcs,
 	int *n_existingp, struct hostset *existing, gfarm_time_t grace,
 	int *n_being_removedp, struct hostset *being_removed, const char *diag,
-	int *req_ok_nump)
+	int *req_ok_nump, int *rep_failp)
 {
 	gfarm_error_t e;
 	int n_all_hosts;
@@ -1240,7 +1288,7 @@ inode_schedule_replication_from_all(
 	e = inode_schedule_replication_within_scope(
 	    inode, tdirset, n_desired, n_srcs, srcs,
 	    &n_all_hosts, all_hosts, n_existingp, existing, grace,
-	    n_being_removedp, being_removed, diag, req_ok_nump);
+	    n_being_removedp, being_removed, diag, req_ok_nump, rep_failp);
 	hostset_free(all_hosts);
 	return (e);
 }
@@ -1250,6 +1298,11 @@ inode_schedule_replication_from_all(
  * and being_removed[] but they may be abled to be used later.
  *
  * srcs[] must be different from existing[].
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex,
+ *	the locks of file_replicating_new() and inode_replication_request()
+ * SLEEPS: yes (see inode_replication_request())
  */
 gfarm_error_t
 inode_schedule_replication(
@@ -1258,7 +1311,7 @@ inode_schedule_replication(
 	int n_srcs, struct host **srcs,
 	int *n_existingp, struct hostset *existing, gfarm_time_t grace,
 	int *n_being_removedp, struct hostset *being_removed, const char *diag,
-	int *req_ok_nump)
+	int *req_ok_nump, int *rep_failp)
 {
 	gfarm_error_t e;
 	int total_repattr;
@@ -1276,7 +1329,7 @@ inode_schedule_replication(
 		    inode, tdirset, repattr, n_srcs, srcs,
 		    n_existingp, existing, grace,
 		    n_being_removedp, being_removed, diag, &total_repattr,
-		    req_ok_nump);
+		    req_ok_nump, rep_failp);
 		if (is_replica_check &&
 		    e == GFARM_ERR_RESOURCE_TEMPORARILY_UNAVAILABLE) {
 			/* retry in replica_check */
@@ -1300,7 +1353,7 @@ inode_schedule_replication(
 	e = inode_schedule_replication_from_all(
 	    inode, tdirset, n_desired,
 	    n_srcs, srcs, n_existingp, existing, grace,
-	    n_being_removedp, being_removed, diag, req_ok_nump);
+	    n_being_removedp, being_removed, diag, req_ok_nump, rep_failp);
 
 	return (e);
 }
@@ -1309,6 +1362,10 @@ inode_schedule_replication(
  * NOTE: excluding_list may or may not include spool_host.
  *	it doesn't if this is called from update_replicas(), but
  *	it does if this this is called from inode_check_pending_replication().
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: the locks of inode_schedule_replication()
+ * SLEEPS: yes (see inode_replication_request())
  */
 static gfarm_error_t
 make_replicas_except(struct inode *inode, struct dirset *tdirset,
@@ -1380,7 +1437,7 @@ make_replicas_except(struct inode *inode, struct dirset *tdirset,
 	e = inode_schedule_replication(
 	    inode, tdirset, 0, desired_replica_number, repattr,
 	    1, srcs, &n_existing, existing, 0,
-	    &n_being_removed, being_removed, diag, &req_ok_num);
+	    &n_being_removed, being_removed, diag, &req_ok_num, NULL);
 
 	hostset_free(existing);
 	hostset_free(being_removed);
@@ -1393,7 +1450,17 @@ static gfarm_error_t
 remove_replica_entity(struct inode *, gfarm_int64_t, struct host *,
 	int, struct dirset *, struct dead_file_copy **);
 
-/* spool_host may be NULL, if GFARM_FILE_TRUNC_PENDING */
+/*
+ * spool_host may be NULL, if GFARM_FILE_TRUNC_PENDING
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex, dfc->mutex,
+ *	removal_pendingq.mutex -> dfc->mutex,
+ *	the locks of remove_replica_entity(), make_replicas_except(),
+ *	file_replicating_new() and inode_replication_request(),
+ *	rep_prioq.mutex, replica_check_mutex
+ * SLEEPS: yes (dbq.mutex, see also inode_replication_request())
+ */
 static void
 update_replicas(struct inode *inode, struct host *spool_host,
 	gfarm_int64_t old_gen, int start_replication,
@@ -1553,6 +1620,13 @@ update_replicas(struct inode *inode, struct host *spool_host,
 	}
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: config_var_mutex, dbq.mutex,
+ *	the locks of remove_replica_entity(),
+ *	total_num_inodes_mutex, dead_file_copy_scan.mutex
+ * SLEEPS: yes (dbq.mutex)
+ */
 static void
 inode_remove(struct inode *inode, struct dirset *tdirset)
 {
@@ -1606,6 +1680,11 @@ inode_remove(struct inode *inode, struct dirset *tdirset)
 		dead_file_copy_inode_status_changed(inode->i_number);
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: the locks of inode_remove()
+ * SLEEPS: yes (dbq.mutex), if the inode is removed
+ */
 static int
 inode_remove_try(struct inode *inode, struct dirset *tdirset)
 {
@@ -2615,7 +2694,7 @@ inode_add_ref_writers(struct inode *inode)
 
 	/* sanity check */
 	if (ia->u.f.writers < 0) {
-		gflog_warning(GFARM_MSG_UNFIXED,
+		gflog_warning(GFARM_MSG_1005744,
 		    "inode_add_ref_writers: "
 		    "unexpected behavior in inode(%lld:%lld): "
 		    "writers=%d, spool_writers=%d",
@@ -2626,6 +2705,14 @@ inode_add_ref_writers(struct inode *inode)
 	}
 
 	++ia->u.f.writers;
+gflog_info(GFARM_MSG_UNFIXED,
+    "inode_add_ref_writers: "
+    "inode(%lld:%lld): "
+    "writers=%d, spool_writers=%d",
+    (long long)inode->i_number,
+    (long long)inode->i_gen,
+    ia->u.f.writers, ia->u.f.spool_writers);
+gfarm_log_backtrace_symbols();
 }
 
 static void
@@ -2638,7 +2725,7 @@ inode_del_ref_writers(struct inode *inode)
 
 	/* sanity check */
 	if (ia->u.f.writers < 0) {
-		gflog_warning(GFARM_MSG_UNFIXED,
+		gflog_warning(GFARM_MSG_1005745,
 		    "inode_del_ref_writers: "
 		    "unexpected behavior in inode(%lld:%lld): "
 		    "writers=%d, spool_writers=%d",
@@ -2647,6 +2734,14 @@ inode_del_ref_writers(struct inode *inode)
 		    ia->u.f.writers, ia->u.f.spool_writers);
 		gfarm_log_backtrace_symbols();
 	}
+gflog_info(GFARM_MSG_UNFIXED,
+    "inode_del_ref_writers: "
+    "inode(%lld:%lld): "
+    "writers=%d, spool_writers=%d",
+    (long long)inode->i_number,
+    (long long)inode->i_gen,
+    ia->u.f.writers, ia->u.f.spool_writers);
+gfarm_log_backtrace_symbols();
 }
 
 void
@@ -2658,7 +2753,7 @@ inode_add_ref_spool_writers(struct inode *inode)
 
 	/* sanity check */
 	if (ia->u.f.spool_writers < 0) {
-		gflog_warning(GFARM_MSG_UNFIXED,
+		gflog_warning(GFARM_MSG_1005746,
 		    "inode_add_ref_spool_writers: "
 		    "unexpected behavior in inode(%lld:%lld): "
 		    "writers=%d, spool_writers=%d",
@@ -2669,6 +2764,14 @@ inode_add_ref_spool_writers(struct inode *inode)
 	}
 
 	++ia->u.f.spool_writers;
+gflog_info(GFARM_MSG_UNFIXED,
+    "inode_add_ref_spool_writers: "
+    "inode(%lld:%lld): "
+    "writers=%d, spool_writers=%d",
+    (long long)inode->i_number,
+    (long long)inode->i_gen,
+    ia->u.f.writers, ia->u.f.spool_writers);
+gfarm_log_backtrace_symbols();
 }
 
 void
@@ -2681,7 +2784,7 @@ inode_del_ref_spool_writers(struct inode *inode)
 
 	/* sanity check */
 	if (ia->u.f.spool_writers < 0) {
-		gflog_warning(GFARM_MSG_UNFIXED,
+		gflog_error(GFARM_MSG_1005747,
 		    "inode_del_ref_spool_writers: "
 		    "unexpected behavior in inode(%lld:%lld): "
 		    "writers=%d, spool_writers=%d",
@@ -2690,6 +2793,14 @@ inode_del_ref_spool_writers(struct inode *inode)
 		    ia->u.f.writers, ia->u.f.spool_writers);
 		gfarm_log_backtrace_symbols();
 	}
+gflog_info(GFARM_MSG_UNFIXED,
+    "inode_del_ref_spool_writers: "
+    "inode(%lld:%lld): "
+    "writers=%d, spool_writers=%d",
+    (long long)inode->i_number,
+    (long long)inode->i_gen,
+    ia->u.f.writers, ia->u.f.spool_writers);
+gfarm_log_backtrace_symbols();
 }
 
 int
@@ -4160,6 +4271,32 @@ inode_create_file_in_lost_found(
 	if (admin == NULL)
 		return (GFARM_ERR_NO_SUCH_USER);
 
+	snprintf(fname, (int)sizeof(fname), "%016llX%016llX-%s",
+	    (unsigned long long)inum_old,
+	    (unsigned long long)gen_old, host_name(host));
+
+	/*
+	 * if the reply of the previous request was lost, or gfsd stopped
+	 * before moving the file, the entry is already there without
+	 * any replica.  let gfsd use the entry.
+	 */
+	if (inode_lookup_relative_internal(lf, fname, GFS_DT_REG,
+	    INODE_LOOKUP, tenant_default(), admin, 0, NULL, &n, NULL)
+	    == GFARM_ERR_NO_ERROR &&
+	    n->u.c.s.f.copies == NULL &&
+	    !inode_is_opened_for_writing(n) &&
+	    inode_get_size(n) == size &&
+	    gfarm_timespec_cmp(inode_get_mtime(n), mtime) == 0) {
+		gflog_notice(GFARM_MSG_UNFIXED,
+		    "inode %lld:%lld on %s -> %lld:%lld: "
+		    "/%s/%s exists without a replica, reused",
+		    (long long)inum_old, (long long)gen_old, host_name(host),
+		    (long long)inode_get_number(n),
+		    (long long)inode_get_gen(n), lost_found, fname);
+		*inodep = n;
+		return (GFARM_ERR_NO_ERROR);
+	}
+
 	n = inode_alloc();
 	if (n == NULL)
 		return (GFARM_ERR_NO_MEMORY);
@@ -4172,11 +4309,6 @@ inode_create_file_in_lost_found(
 	inode_created(n);
 	inode_set_mtime_in_cache(n, mtime);
 	inode_db_init(n);
-
-	snprintf(fname, (int)sizeof(fname), "%016llX%016llX-%s",
-	    (unsigned long long)inum_old,
-	    (unsigned long long)gen_old, host_name(host));
-
 
 	/*
 	 * protect `n' from being incorrectly removed by inode_remove_try() in
@@ -4374,7 +4506,15 @@ completed:
 }
 #endif /* non-recursive version */
 
-/* returns 1, if stopped, or tree is modified during giant_lock release */
+/*
+ * returns 1, if stopped, or tree is modified during giant_lock release
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: giant_lock (re-acquired after (*interval)()),
+ *	and the locks of (*callback)() and (*interval)()
+ * SLEEPS: yes (giant_lock, if (*callback)() returns
+ *	INODE_SCAN_RELEASE_GIANT_LOCK)
+ */
 int
 inode_foreach_in_subtree_interruptible(struct inode *inode, void *closure,
 	enum inode_scan_choice (*callback)(void *, struct inode *),
@@ -5323,6 +5463,13 @@ inode_fhclose_read(struct inode *inode, struct gfarm_timespec *atime)
 	return (GFARM_ERR_NO_ERROR);
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex, config_var_mutex,
+ *	the locks of make_replicas_except(),
+ *	rep_prioq.mutex, replica_check_mutex
+ * SLEEPS: yes (see make_replicas_except())
+ */
 void
 inode_check_pending_replication(struct file_opening *fo)
 {
@@ -5679,7 +5826,7 @@ inode_has_writable_replica(struct inode *inode)
 	for (copy = inode->u.c.s.f.copies; copy != NULL;
 	    copy = copy->host_next) {
 		if (FILE_COPY_IS_VALID(copy) &&
-		    host_is_disk_available(copy->host, 0))
+		    host_is_disk_available_or_unknown(copy->host, 0))
 			return (1);
 	}
 	return (0);
@@ -5903,7 +6050,7 @@ inode_schedule_confirm_for_write(struct file_opening *opening,
 		 * because it incurs a race.
 		 */
 		if (FILE_COPY_IS_VALID(copy) /* == inode_has_replica() */) {
-			if (host_is_disk_available(spool_host, 0))
+			if (host_is_disk_available_or_unknown(spool_host, 0))
 				return (GFARM_ERR_NO_ERROR);
 			else
 				return (GFARM_ERR_NO_SPACE);
@@ -6094,7 +6241,13 @@ inode_schedule_file_default(struct file_opening *opening,
 gfarm_error_t (*inode_schedule_file)(struct file_opening *, struct peer *,
 	gfarm_int32_t *, struct host ***) = inode_schedule_file_default;
 
-/* remove file_copy metadata on an already removed filesystem node */
+/*
+ * remove file_copy metadata on an already removed filesystem node
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex, dirquota_check_ctl.mutex
+ * SLEEPS: no
+ */
 void
 inode_remove_file_copy_for_invalid_host(gfarm_ino_t inum)
 {
@@ -6176,6 +6329,11 @@ inode_remove_replica_in_cache(struct inode *inode, struct host *spool_host)
 
 static unsigned long long file_replicating_count = 0;
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: giant_lock
+ * SLEEPS: yes (giant_lock)
+ */
 void
 replication_info(void)
 {
@@ -6200,6 +6358,10 @@ replication_info(void)
 
 /*
  * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex, dirquota_check_ctl.mutex,
+ *	and the locks of host_replicating_new(),
+ *	and peer::replication_mutex, peer_closing_queue.mutex in error case
+ * SLEEPS: no
  */
 static gfarm_error_t
 file_replicating_new(struct inode *inode, struct host *dst, struct host *src,
@@ -6278,6 +6440,9 @@ file_replicating_new(struct inode *inode, struct host *dst, struct host *src,
 
 /*
  * PREREQUISITE: giant_lock
+ * LOCKS: peer::replication_mutex, peer_closing_queue.mutex,
+ *	and the locks of inode_remove() via inode_remove_try()
+ * SLEEPS: yes (dbq.mutex), if the inode is removed
  */
 static void
 file_replicating_free(struct file_replicating *fr)
@@ -6316,6 +6481,10 @@ file_replicating_free(struct file_replicating *fr)
 /*
  * this does not generate dead_file_copy, thus, only can be used
  * for an error at async_back_channel_replication_request().
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: the locks of file_replicating_free()
+ * SLEEPS: yes (dbq.mutex, see file_replicating_free())
  */
 static void
 file_replicating_free_by_error_before_request(struct file_replicating *fr)
@@ -6341,6 +6510,14 @@ file_replicating_get_gen(struct file_replicating *fr)
  * NOTE:
  * - caller of this function should acquire giant_lock as well
  * - caller of this function should NOT call db_begin()/db_end() around this
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: dbq.mutex, dirquota_check_ctl.mutex, abstract_host::mutex,
+ *	total_disk_mutex, dfc->mutex, removal_pendingq.mutex -> dfc->mutex,
+ *	dead_file_copy_scan.mutex, config_var_mutex, replica_check_mutex,
+ *	and the locks of inode_remove_replica_incomplete() and
+ *	file_replicating_free()
+ * SLEEPS: yes (dbq.mutex)
  */
 gfarm_error_t
 inode_replicated(struct file_replicating *fr,
@@ -6351,6 +6528,9 @@ inode_replicated(struct file_replicating *fr,
 {
 	struct inode *inode = fr->inode;
 	int transaction = 0;
+	/* gfarm_read_only is not changed while giant_lock is held */
+	int read_only = gfarm_read_only_mode();
+	int completed;
 	gfarm_error_t e = GFARM_ERR_NO_ERROR;
 	static const char diag[] = "inode_replicated";
 
@@ -6404,14 +6584,31 @@ inode_replicated(struct file_replicating *fr,
 		}
 	}
 
-	if (db_begin(diag) == GFARM_ERR_NO_ERROR)
+	/*
+	 * the metadata must not be modified in read_only mode,
+	 * and db_begin() aborts gfmd in that case.
+	 * the callees do not modify the metadata in read_only mode.
+	 */
+	if (!read_only && db_begin(diag) == GFARM_ERR_NO_ERROR)
 		transaction = 1;
 
-	if (src_errcode == GFARM_ERR_NO_ERROR &&
+	completed =
+	    src_errcode == GFARM_ERR_NO_ERROR &&
 	    dst_errcode == GFARM_ERR_NO_ERROR &&
 	    inode_is_file(inode) &&
 	    size == inode_get_size(inode) &&
-	    fr->igen == inode_get_gen(inode)) {
+	    fr->igen == inode_get_gen(inode);
+
+	if (completed && read_only) {
+		/* neither the cksum nor the replica can be recorded */
+		gflog_error(GFARM_MSG_UNFIXED,
+		    "inode %lld:%lld: replication to %s completed, "
+		    "but gfmd became read_only during the replication, "
+		    "the replica is lost",
+		    (long long)inode_get_number(inode), (long long)fr->igen,
+		    host_name(fr->dst));
+		e = GFARM_ERR_READ_ONLY_FILE_SYSTEM;
+	} else if (completed) {
 		if (cksum_enabled &&
 		    (cksum_request_flags &
 		    GFS_PROTO_REPLICATION_CKSUM_REQFLAG_INTERNAL_SUM_AVAIL
@@ -6500,7 +6697,8 @@ inode_replicated(struct file_replicating *fr,
 		inode_remove_replica_incomplete(inode, fr->dst, fr->igen);
 
 	if (fr->cleanup != NULL) {
-		if (dead_file_copy_is_removable(fr->cleanup))
+		/* do not start a removal in read_only mode */
+		if (!read_only && dead_file_copy_is_removable(fr->cleanup))
 			removal_pendingq_enqueue(fr->cleanup);
 		else {
 			/*
@@ -6520,12 +6718,22 @@ inode_replicated(struct file_replicating *fr,
 	if (transaction)
 		db_end(diag);
 
-	if (e == GFARM_ERR_INVALID_FILE_REPLICA &&
+	if (completed && read_only) {
+		/*
+		 * make the replica again.
+		 * replica_check waits until read_only mode is disabled.
+		 */
+		replica_check_start_rep_result_failed();
+	} else if (e == GFARM_ERR_INVALID_FILE_REPLICA &&
 	    src_errcode != GFARM_ERR_INVALID_FILE_REPLICA &&
 	    src_errcode != GFARM_ERR_CHECKSUM_MISMATCH) {
 		/*
-		 * XXX - src_errcode check is a workaround to avoid
-		 * infinite loop of replica check until #836 is fixed
+		 * src_errcode check avoids infinite loop of replica
+		 * check, which repeats replication from the corrupted
+		 * source replica.  Since #836 was fixed, the source
+		 * gfsd moves the corrupted replica to lost+found and
+		 * reports replica_lost, so this check is only a
+		 * safeguard in case the report fails.
 		 *
 		 * #647 - workaround for #646 - retry replication when
 		 * a result of replication is failure
@@ -6648,6 +6856,11 @@ inode_dead_file_copy_added(gfarm_ino_t inum, gfarm_int64_t igen,
 /*
  * 'valid == 0' means that the replica is not ready right now, and
  * going to be created or removed.
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: dirquota_check_ctl.mutex,
+ *	and abstract_host::mutex, total_disk_mutex, dbq.mutex if valid
+ * SLEEPS: yes (dbq.mutex) if valid, otherwise no
  */
 gfarm_error_t
 inode_add_replica(struct inode *inode, struct host *spool_host, int valid)
@@ -6681,6 +6894,12 @@ inode_add_file_copy_in_cache(struct inode *inode, struct host *host)
 	    inode_add_replica_internal(inode, host, FILE_COPY_VALID, 1, 1));
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: dirquota_check_ctl.mutex, abstract_host::mutex, total_disk_mutex,
+ *	dbq.mutex
+ * SLEEPS: yes (dbq.mutex)
+ */
 static gfarm_error_t
 remove_replica_metadata(struct inode *inode, struct host *spool_host,
 	struct dirset *tdirset)
@@ -6701,6 +6920,13 @@ remove_replica_metadata(struct inode *inode, struct host *spool_host,
 	return (e);
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: dfc_allq.mutex, dbq.mutex, dfc->mutex,
+ *	removal_pendingq.mutex -> dfc->mutex,
+ *	and the locks of remove_replica_metadata() if valid
+ * SLEEPS: yes (dbq.mutex)
+ */
 static gfarm_error_t
 remove_replica_entity(struct inode *inode, gfarm_int64_t gen,
 	struct host *spool_host, int valid, struct dirset *tdirset,
@@ -6728,6 +6954,11 @@ remove_replica_entity(struct inode *inode, gfarm_int64_t gen,
 	return (dfc == NULL ? GFARM_ERR_NO_MEMORY : GFARM_ERR_NO_ERROR);
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: nothing
+ * SLEEPS: no
+ */
 void
 inode_remove_replica_completed(gfarm_ino_t inum, gfarm_int64_t igen,
 	struct host *host)
@@ -6770,6 +7001,13 @@ inode_replica_is_removable(struct inode *inode, struct file_copy *copy,
 	return (GFARM_ERR_NO_ERROR); /* removable */
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex, config_var_mutex,
+ *	dfc_allq.mutex, dfc->mutex,
+ *	and the locks of remove_replica_entity() and remove_replica_metadata()
+ * SLEEPS: yes (dbq.mutex)
+ */
 static gfarm_error_t
 inode_remove_replica_internal(struct inode *inode, struct host *spool_host,
 	gfarm_int64_t gen, struct replica_spec *replica_spec,
@@ -6843,6 +7081,20 @@ inode_remove_replica_internal(struct inode *inode, struct host *spool_host,
 				    (unsigned long long)gen,
 				    host_name(spool_host));
 				e = GFARM_ERR_READ_ONLY_FILE_SYSTEM;
+				if (!FILE_COPY_IS_VALID(copy)) {
+					/*
+					 * an incomplete replica is not
+					 * recorded in the backend DB.
+					 * forget it, otherwise replication
+					 * to this host is refused forever as
+					 * "already in progress".
+					 * its entity is left on the host,
+					 * because a dead_file_copy cannot be
+					 * made in read_only mode.
+					 */
+					*foundp = copy->host_next;
+					free(copy);
+				}
 			} else {
 				/*
 				 * XXX FIXME invalid_is_removable case is wrong
@@ -6937,6 +7189,12 @@ inode_remove_replica_internal(struct inode *inode, struct host *spool_host,
 	return (e);
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex, config_var_mutex, dfc_allq.mutex, dfc->mutex,
+ *	and the locks of remove_replica_metadata()
+ * SLEEPS: yes (dbq.mutex)
+ */
 gfarm_error_t
 inode_remove_replica_lost(
 	struct inode *inode, struct host *spool_host, gfarm_int64_t gen)
@@ -6949,6 +7207,11 @@ inode_remove_replica_lost(
 	    NULL, NULL, 0, 1, 1, NULL));
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: the locks of inode_remove_replica_internal()
+ * SLEEPS: yes (dbq.mutex)
+ */
 gfarm_error_t
 inode_remove_replica_protected(struct inode *inode, struct host *spool_host,
 	struct replica_spec *replica_spec, struct dirset *tdirset)
@@ -6970,7 +7233,13 @@ inode_remove_replica_orphan(struct inode *inode, struct host *spool_host)
 	    inode_get_gen(inode), NULL, NULL, 1, 0, 1, NULL));
 }
 
-/* remove an incomplete replica, when a replication fails */
+/*
+ * remove an incomplete replica, when a replication fails
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: the locks of inode_remove_replica_internal()
+ * SLEEPS: yes (dbq.mutex)
+ */
 void
 inode_remove_replica_incomplete(struct inode *inode, struct host *spool_host,
 	gfarm_int64_t gen)
@@ -7115,6 +7384,13 @@ inode_replication_get_cksum_mode(struct inode *inode, struct host *src,
  *			src-gfsd calculates cksum, and gfmd stores the cksum
  *
  * NOTE: the memory owner of `fr' is changed to this callee function.
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex, thread_pool::mutex, thrjobq::mutex,
+ *	and the locks of file_replicating_free_by_error_before_request()
+ *	in error case
+ * SLEEPS: yes (thrjobq::nonfull if back_channel_send_thread_pool is full,
+ *	and dbq.mutex in error case)
  */
 gfarm_error_t
 inode_replication_request(
@@ -7269,6 +7545,11 @@ inode_replica_list_by_name_with_dead_host(struct inode *inode,
 	return (inode_replica_list_by_name_common(inode, 0, np, hostsp));
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex, dfc_allq.mutex -> abstract_host::mutex
+ * SLEEPS: no
+ */
 gfarm_error_t
 inode_replica_info_get(struct inode *inode, gfarm_int32_t iflags,
 	gfarm_int32_t *np,

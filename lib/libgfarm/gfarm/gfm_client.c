@@ -189,7 +189,8 @@ gfm_client_connection_auth_method(struct gfm_connection *gfm_server)
 int
 gfm_client_is_connection_valid(struct gfm_connection *gfm_server)
 {
-	return (gfp_is_cached_connection(gfm_server->cache_entry));
+	return (gfp_is_cached_connection(&staticp->server_cache,
+	    gfm_server->cache_entry));
 }
 
 const char *
@@ -288,6 +289,12 @@ gfm_client_connection_failover_count(struct gfm_connection *gfm_server)
 	return (gfm_server->failover_count);
 }
 
+gfarm_pid_t
+gfm_client_pid(struct gfm_connection *gfm_server)
+{
+	return (gfm_server->pid);
+}
+
 int
 gfm_client_process_equal(struct gfm_connection *gfm_server,
 	gfarm_int32_t keytype, const char *sharedkey,
@@ -354,7 +361,8 @@ int
 gfm_cached_connection_had_connection_error(struct gfm_connection *gfm_server)
 {
 	/* i.e. gfm_client_purge_from_cache() was called due to an error */
-	return (!gfp_is_cached_connection(gfm_server->cache_entry));
+	return (!gfp_is_cached_connection(&staticp->server_cache,
+	    gfm_server->cache_entry));
 }
 
 void
@@ -596,8 +604,6 @@ gfm_client_connection0(struct gfp_cached_connection *cache_entry,
 	    struct pollfd **, int *),
 	struct gfm_connection **gfm_serverp, struct gfarm_filesystem **fsp)
 {
-	/* FIXME timeout must be configurable */
-#define GFM_CLIENT_CONNECT_TIMEOUT (1000 * 10)
 	gfarm_error_t e;
 	struct gfm_connection *gfm_server;
 	int port, sock;
@@ -611,7 +617,7 @@ gfm_client_connection0(struct gfp_cached_connection *cache_entry,
 	int i, nfd, r, nerr = 0;
 	struct pollfd *pfd;
 	struct gfm_client_connect_info *ci;
-	struct timeval timeout;
+	struct timeval timeout, now, rest;
 #endif /* __KERNEL__ */
 
 	hostname = gfp_cached_connection_hostname(cache_entry);
@@ -627,13 +633,20 @@ gfm_client_connection0(struct gfp_cached_connection *cache_entry,
 		return (e);
 
 	gettimeofday(&timeout, NULL);
-	timeout.tv_sec += GFM_CLIENT_CONNECT_TIMEOUT;
+	timeout.tv_sec += gfarm_ctxp->gfmd_authentication_timeout;
 	sock = -1;
 	e = GFARM_ERR_NO_ERROR;
 	do {
+		/*
+		 * wait until `timeout' in total, even if this loop is
+		 * repeated due to errors of some of the connections
+		 */
+		rest = timeout;
+		gettimeofday(&now, NULL);
+		gfarm_timeval_sub(&rest, &now);
 		errno = 0;
-		r = poll(pfds, nfd,
-		    gfarm_ctxp->gfmd_authentication_timeout * 1000);
+		r = rest.tv_sec < 0 ? 0 : poll(pfds, nfd,
+		    rest.tv_sec * 1000 + rest.tv_usec / 1000);
 		if (r == -1) {
 			e = gfarm_errno_to_error(errno);
 			gflog_debug(GFARM_MSG_1003877,
@@ -681,8 +694,7 @@ gfm_client_connection0(struct gfp_cached_connection *cache_entry,
 				break;
 			}
 		}
-	} while (sock == -1 && e == GFARM_ERR_NO_ERROR &&
-	    !gfarm_timeval_is_expired(&timeout));
+	} while (sock == -1 && e == GFARM_ERR_NO_ERROR);
 
 	for (i = 0; i < nfd; ++i) {
 		ci = &cis[i];
@@ -1513,9 +1525,11 @@ gfm_client_rpc_result(struct gfm_connection *gfm_server, int just,
 	check_connection_or_purge(gfm_server, e);
 
 	if (e != GFARM_ERR_NO_ERROR) {
-		gflog_debug(GFARM_MSG_1001106,
-			"gfp_xdr_vrpc_result() failed: %s",
-			gfarm_error_string(e));
+		gflog_debug(GFARM_MSG_1005762,
+		    "pid=%lld, failover_count=%d: "
+		    "gfp_xdr_vrpc_result() failed: %s",
+		    (long long)gfm_server->pid, gfm_server->failover_count,
+		    gfarm_error_string(e));
 		return (e);
 	}
 	if (errcode != 0) {
@@ -1548,7 +1562,10 @@ gfm_client_vrpc(struct gfm_connection *gfm_server, int just, int do_timeout,
 	check_connection_or_purge(gfm_server, e);
 
 	if (e != GFARM_ERR_NO_ERROR) {
-		gflog_debug(GFARM_MSG_1001108, "gfp_xdr_vrpc(%d) failed: %s",
+		gflog_debug(GFARM_MSG_1005763,
+		    "pid=%lld, failover_count=%d: "
+		    "gfp_xdr_vrpc(command=%d) failed: %s",
+		    (long long)gfm_server->pid, gfm_server->failover_count,
 		    command, gfarm_error_string(e));
 		return (e);
 	}
@@ -5323,19 +5340,29 @@ gfm_client_compound_fd_op(struct gfm_connection *gfm_server, gfarm_int32_t fd,
 
 	else if ((e = gfm_client_compound_begin_result(gfm_server))
 	    != GFARM_ERR_NO_ERROR)
-		gflog_warning(GFARM_MSG_1000065, "compound_begin result: %s",
+		gflog_warning(GFARM_MSG_UNFIXED,
+		    "compound_begin pid=%lld fd=%d failover_count=%d "
+		    "result: %s",
+		    (long long)gfm_client_pid(gfm_server),
+		    fd, gfm_client_connection_failover_count(gfm_server),
 		    gfarm_error_string(e));
 	else if ((e = gfm_client_put_fd_result(gfm_server))
 	    != GFARM_ERR_NO_ERROR)
-		gflog_warning(GFARM_MSG_1000066, "put_fd result: %s",
+		gflog_warning(GFARM_MSG_UNFIXED,
+		    "put_fd pid=%lld fd=%d failover_count=%d result: %s",
+		    (long long)gfm_client_pid(gfm_server),
+		    fd, gfm_client_connection_failover_count(gfm_server),
 		    gfarm_error_string(e));
 	else if ((e = (*result_op)(gfm_server, closure))
 	    != GFARM_ERR_NO_ERROR)
-		;
+		gflog_warning(GFARM_MSG_UNFIXED,
+		    "result_op:%p fd=%d result: %s",
+		    result_op, fd, gfarm_error_string(e));
 	else if ((e = gfm_client_compound_end_result(gfm_server))
 	    != GFARM_ERR_NO_ERROR) {
-		gflog_warning(GFARM_MSG_1000067, "compound_end result: %s",
-		    gfarm_error_string(e));
+		gflog_warning(GFARM_MSG_UNFIXED,
+		    "compound_end fd=%d result: %s",
+		    fd, gfarm_error_string(e));
 		if (cleanup_op != NULL)
 			(*cleanup_op)(gfm_server, closure);
 	}

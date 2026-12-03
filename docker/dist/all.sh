@@ -4,16 +4,38 @@ status=1
 PROG=$(basename $0)
 trap '[ $status = 0 ] && echo All set || echo NG: $PROG; exit $status' 0 1 2 15
 
+: ${CHECK_RETRY_MAX:=30}
+
+check_retry()
+{
+	tries=0
+	while ! "$@"; do
+		tries=$((tries + 1))
+		echo "check_retry: $* failed ($tries/$CHECK_RETRY_MAX)"
+		[ $tries -ge "$CHECK_RETRY_MAX" ] && return 1
+		sleep 1
+	done
+}
+
 build_pkg=false
 gfarm_config=all
 install_option=
+san_option=
+clean_option=
+use_gsi=true
 REGRESS=false
 REGRESS_FULL=false
+REGRESS_GFARM2FS=false
+REGRESS_GFARM2FS_FULL=false
 
-: ${ASAN_OPTIONS=halt_on_error=false,log_exe_name=true,log_path=/var/tmp/gfarm.log.asan}
-: ${LSAN_OPTIONS=halt_on_error=false,log_exe_name=true,log_path=/var/tmp/gfarm.log.lsan}
-: ${UBSAN_OPTIONS=halt_on_error=false,log_exe_name=true,log_path=/var/tmp/gfarm.log.ubsan}
-: ${TSAN_OPTIONS=halt_on_error=false,log_exe_name=true,log_path=/var/tmp/gfarm.log.tsan}
+: ${ASAN_OPTIONS=halt_on_error=false:log_exe_name=true:log_path=/var/tmp/gfarm.log.asan}
+LSAN_SUPP=$(cd $(dirname $0) && pwd)/lsan.supp
+# fast_unwind_on_malloc=0: lsan.supp does not match a stack truncated by
+# the fast unwinder at a library built without frame pointers
+: ${LSAN_OPTIONS=halt_on_error=false:log_exe_name=true:log_path=/var/tmp/gfarm.log.lsan:suppressions=$LSAN_SUPP:fast_unwind_on_malloc=0}
+: ${UBSAN_OPTIONS=halt_on_error=false:log_exe_name=true:log_path=/var/tmp/gfarm.log.ubsan}
+TSAN_SUPP=$(cd $(dirname $0) && pwd)/tsan.supp
+: ${TSAN_OPTIONS=halt_on_error=false:log_exe_name=true:log_path=/var/tmp/gfarm.log.tsan:suppressions=$TSAN_SUPP}
 export ASAN_OPTIONS LSAN_OPTIONS UBSAN_OPTIONS TSAN_OPTIONS
 
 while [ $# -gt 0 ]
@@ -31,12 +53,24 @@ do
 	     REGRESS=true
 	     [ $1 = "regress_full" ] && REGRESS_FULL=true
 	     } ;;
+	regress_gfarm2fs|regress_gfarm2fs_full)
+	     $build_pkg || {
+	     gfarm_config=all
+	     install_option=
+	     REGRESS_GFARM2FS=true
+	     [ $1 = "regress_gfarm2fs_full" ] && REGRESS_GFARM2FS_FULL=true
+	     } ;;
 	asan|tsan)
-	     install_option="$install_option $1" ;;
+	     san_option="$1" ;;
+	skip_gsi)
+	     use_gsi=false ;;
+	clean)
+	     clean_option=clean ;;
 	*) exit 1 ;;
 	esac
 	shift
 done
+install_option="$install_option $san_option $clean_option"
 
 # sanity
 [ -f ./install.sh ]
@@ -99,6 +133,15 @@ else
 		 > /dev/null)")
 fi
 
+# install scitokens-cpp before cyrus-sasl-xoauth2-idp
+# when building RPMs for openSUSE
+if $build_pkg && type lsb_release >/dev/null 2>&1 &&
+	[ "$(lsb_release -i | awk '{print $NF}')" = openSUSE ]; then
+	PKG=scitokens-cpp; export PKG
+	(cd ~/gfarm && sh $DISTDIR/mkrpm.sh)
+	sh ./install-rpm.sh
+fi
+
 # install cyrus-sasl-xoauth2-idp
 PKG=cyrus-sasl-xoauth2-idp; export PKG
 sasl_libdir=$(pkg-config --variable=libdir libsasl2)
@@ -112,16 +155,23 @@ else
 	 sh $DISTDIR/install.sh $install_option)
 fi
 
-cat <<EOF | sudo tee $sasl_libdir/sasl2/gfarm.conf > /dev/null
+{
+cat <<EOF
 log_level: 7
 mech_list: XOAUTH2 ANONYMOUS PLAIN
 xoauth2_scope: hpci
 xoauth2_aud: hpci
 xoauth2_user_claim: hpci.id
 EOF
-cat <<EOF | sudo tee $sasl_libdir/sasl2/gfarm-client.conf > /dev/null
+[ -n "${https_proxy:-}" ] && echo "proxy: ${https_proxy}"
+[ -n "${no_proxy:-}" ] && echo "no_proxy: ${no_proxy}"
+} | sudo tee "$sasl_libdir/sasl2/gfarm.conf" >/dev/null
+
+{
+cat <<EOF
 xoauth2_user_claim: hpci.id
 EOF
+} | sudo tee "$sasl_libdir/sasl2/gfarm-client.conf" >/dev/null
 
 cp $sasl_libdir/sasl2/gfarm*.conf ~/local
 gfarm-prun -p sudo cp local/gfarm*.conf $sasl_libdir/sasl2
@@ -132,11 +182,14 @@ LIBXSAN=$(ldd /usr/local/bin/gfstatus |
 	awk '$1 ~ /lib(hwa|a|l|ub|t)san\.so\./ && $2 == "=>" {
 		if (p) p = p ":" $3; else p = $3 } END {print p}')
 
+# setarch -R: libasan of GCC 11 (e.g. Rocky Linux 9) preloaded into a
+# program built without it crashes by SEGV at random with ASLR, when
+# vm.mmap_rnd_bits is 32
 PASS=PASSWORD
 gfarm-prun -p -a \
-  "echo $PASS | sudo ${LIBXSAN:+LD_PRELOAD=$LIBXSAN} saslpasswd2 -c $(id -un)"
+  "echo $PASS | sudo ${LIBXSAN:+setarch -R env LD_PRELOAD=$LIBXSAN} saslpasswd2 -c $(id -un)"
 gfarm-prun -p -a \
-	"sudo chown _gfarmfs /etc/sasldb2 /etc/sasl2/sasldb2 > /dev/null 2>&1"
+  "sudo chown _gfarmfs /etc/sasldb2 /etc/sasl2/sasldb2 > /dev/null 2>&1 || :"
 
 # set up certificates
 sh ./key.sh
@@ -148,12 +201,18 @@ sh ./tlscert.sh
 if [ $gfarm_config = all ]; then
 	# set up Gfarm-1 with 5 nodes
 	echo c1 c2 c3 c4 c5 | sh ./config.sh - &
+	pids=$!
 
 	# set up Gfarm-2 to Gfarm-4 with 1 node
 	for h in c6 c7 c8; do
 		echo $h | ssh $h sh $PWD/config.sh - &
+		pids="$pids $!"
 	done
-	wait
+	config_status=0
+	for pid in $pids; do
+		wait $pid || config_status=1
+	done
+	[ $config_status = 0 ]
 else
 	echo c1 | sh ./config.sh -
 fi
@@ -162,7 +221,7 @@ fi
 AUTH=
 for a in $(gfstatus -S | grep 'client auth' | grep -v not | awk '{ print $3 }')
 do
-	[ $a = gsi ] && AUTH="$AUTH gsi gsi_auth"
+	[ $a = gsi ] && $use_gsi && AUTH="$AUTH gsi gsi_auth"
 	[ $a = tls ] && AUTH="$AUTH tls_sharedsecret tls_client_certificate"
 	[ $a = sasl ] && AUTH="$AUTH sasl sasl_auth anonymous anonymous_auth"
 done
@@ -171,18 +230,20 @@ for a in $AUTH
 do
 	echo "*** $a ***"
 	sh ./edconf.sh $a > /dev/null
-	sh ./check.sh
+	check_retry sh ./check.sh
 	if [ $gfarm_config = all ]; then
 		for h in c6 c7 c8; do
 			ssh $h sh $PWD/edconf.sh $a > /dev/null
-			ssh $h sh $PWD/check.sh
+			check_retry ssh $h sh $PWD/check.sh
 		done
 	fi
 	case $a in
 	gsi*|\
 	tls_sharedsecret|sasl_auth|anonymous_auth)
-		$REGRESS_FULL || continue ;;
+		$REGRESS_FULL || $REGRESS_GFARM2FS_FULL || continue ;;
 	esac
+	$REGRESS_GFARM2FS && ~/gfarm/gfarm2fs/regress/regress.sh
+
 	$build_pkg && continue
 	$REGRESS && sh ./regress.sh
 	$REGRESS && sh ./regress-xattr.sh

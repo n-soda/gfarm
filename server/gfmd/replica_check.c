@@ -179,9 +179,24 @@ static double total_yield_time;
 static gfarm_uint64_t req_ok_num_total, req_ok_size_total;
 static gfarm_uint64_t remove_num_total, remove_size_total;
 
+/* reasons why replica_check_fix() could not fix replicas, see also inode.h */
+#define REPLICA_CHECK_FAIL_LOST		0x100 /* lost all replicas */
+#define REPLICA_CHECK_FAIL_NO_SOURCE	0x200 /* no available replica */
+
+/* number of files that replica_check_main() could not fix, for each reason */
+static gfarm_uint64_t lost_num_total, no_source_num_total;
+static gfarm_uint64_t unschedulable_num_total, removing_num_total;
+static gfarm_uint64_t unsatisfied_num_total, quota_exceeded_num_total;
+static gfarm_uint64_t request_failed_num_total, fewer_num_total;
+static gfarm_uint64_t retry_num_total;
+
 /*
  * 0: The replica should not be removed.
  * 1: The replica may be removed. (try inode_remove_replica_protected)
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex
+ * SLEEPS: no
  */
 static int
 replica_check_remove_grace_is_over(struct inode *inode,
@@ -242,6 +257,13 @@ replica_check_remove_grace_disabled(struct inode *inode,
 	return (1); /* remove all surplus replicas immediately */
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: abstract_host::mutex, replica_check_ctrl_mutex,
+ *	and the locks of inode_remove_replica_protected()
+ *	(config_var_mutex, dbq.mutex, dead_file_copy related mutexes, ...)
+ * SLEEPS: yes (dbq.mutex)
+ */
 static gfarm_error_t
 replica_check_remove_replicas(struct inode *inode,
 	int n_srcs, struct host **srcs, struct replication_info *info)
@@ -364,8 +386,19 @@ replica_check_remove_replicas(struct inode *inode,
 	return (e); /* GFARM_ERR_FILE_BUSY: retry */
 }
 
+/*
+ * REPLICA_CHECK_FAIL_* and INODE_REP_FAIL_* are OR-ed into *failp
+ *
+ * PREREQUISITE: giant_lock
+ * LOCKS: config_var_mutex, dbq.mutex, replica_check_ctrl_mutex,
+ *	and the locks of inode_schedule_replication()
+ *	(abstract_host::mutex, the mutexes of back_channel_send_thread_pool,
+ *	...) and replica_check_remove_replicas()
+ * SLEEPS: yes (dbq.mutex, and inode_replication_request() may wait for
+ *	the job queue of back_channel_send_thread_pool to become non-full)
+ */
 static gfarm_error_t
-replica_check_fix(struct replication_info *info)
+replica_check_fix(struct replication_info *info, int *failp)
 {
 	gfarm_error_t e;
 	struct inode *inode = inode_lookup(info->inum);
@@ -410,6 +443,7 @@ replica_check_fix(struct replication_info *info)
 		    "replica_check: %lld:%lld:%s: lost all replicas",
 		    (long long)info->inum, (long long)info->gen,
 		    user_tenant_name(inode_get_user(inode)));
+		*failp |= REPLICA_CHECK_FAIL_LOST;
 		return (GFARM_ERR_NO_ERROR); /* error, ignore */
 	}
 
@@ -435,6 +469,7 @@ replica_check_fix(struct replication_info *info)
 		    "replica_check: %lld:%lld:%s: no available replica",
 		    (long long)info->inum, (long long)info->gen,
 		    user_tenant_name(inode_get_user(inode)));
+		*failp |= REPLICA_CHECK_FAIL_NO_SOURCE;
 		return (GFARM_ERR_NO_ERROR); /* ignore */
 	}
 
@@ -459,7 +494,7 @@ replica_check_fix(struct replication_info *info)
 	    info->replica_spec.desired_number, info->replica_spec.repattr,
 	    n_srcs, srcs, &n_existing, existing,
 	    gfarm_replica_check_host_down_thresh, /* giant_lock()ed */
-	    &n_being_removed, being_removed, diag, &req_ok_num);
+	    &n_being_removed, being_removed, diag, &req_ok_num, failp);
 
 	if (e == GFARM_ERR_NO_ERROR && replica_check_remove_enabled())
 		/* remove excessive number of replicas */
@@ -476,6 +511,11 @@ replica_check_fix(struct replication_info *info)
 	return (e);
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: nothing
+ * SLEEPS: no
+ */
 static void
 replica_check_desired_set(
 	struct inode *dir_ino, struct inode *file_ino,
@@ -512,6 +552,11 @@ replica_check_stack_init(void)
 	return (1);
 }
 
+/*
+ * PREREQUISITE: giant_lock
+ * LOCKS: nothing
+ * SLEEPS: no
+ */
 static void
 replica_check_stack_push(struct inode *dir_ino, struct inode *file_ino,
 	struct dirset *tdirset)
@@ -560,6 +605,11 @@ static struct rep_prioq rep_prioq = {
 
 int rep_prioq_count_max = 0;
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: rep_prioq.mutex
+ * SLEEPS: no
+ */
 static int
 replica_check_queue_count(const char *diag) {
 	int count;
@@ -580,6 +630,11 @@ replica_check_queue_is_full(const char *diag) {
 	return (replica_check_queue_count(diag) > REP_PRIOQ_MAX);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: rep_prioq.mutex
+ * SLEEPS: no
+ */
 static void
 replica_check_enqueue_internal(struct replication_info *info, const char *diag)
 {
@@ -680,6 +735,13 @@ sleep_time_update(int *varp, int nanosec)
 	*varp = nanosec;
 }
 
+/*
+ * PREREQUISITE: nothing (must not hold giant_lock)
+ * LOCKS: giant_lock -> config_var_mutex,
+ *	config_var_mutex (while giant_lock is temporarily released)
+ * SLEEPS: yes (giant_lock, nanosleep, and cond_wait in
+ *	gfarm_read_only_disabled_wait() during read_only mode)
+ */
 static void
 replica_check_giant_lock(void)
 {
@@ -752,9 +814,13 @@ replica_check_giant_lock_init()
 }
 
 /*
- * PREREQUISITE: nothing
- * LOCKS: giant_lock
- * SLEEPS: no
+ * PREREQUISITE: nothing (must not hold giant_lock)
+ * LOCKS: giant_lock -> config_var_mutex,
+ *	giant_lock -> dirquota_check_ctl.mutex, config_var_mutex
+ *	(only if tdirset is set)
+ * SLEEPS: yes (giant_lock, nanosleep in replica_check_giant_lock(),
+ *	cond_wait in gfarm_read_only_disabled_wait() during read_only mode)
+ *	(only if tdirset is set)
  */
 static void
 replication_info_free(struct replication_info *rep_info)
@@ -770,6 +836,36 @@ replication_info_free(struct replication_info *rep_info)
 
 static void replica_check_priority_task(void);
 
+static void
+replica_check_count_failures(int fail)
+{
+	if (fail & REPLICA_CHECK_FAIL_LOST)
+		lost_num_total++;
+	if (fail & REPLICA_CHECK_FAIL_NO_SOURCE)
+		no_source_num_total++;
+	if (fail & INODE_REP_FAIL_UNSCHEDULABLE)
+		unschedulable_num_total++;
+	if (fail & INODE_REP_FAIL_REMOVING)
+		removing_num_total++;
+	if (fail & INODE_REP_FAIL_UNSATISFIED)
+		unsatisfied_num_total++;
+	if (fail & INODE_REP_FAIL_QUOTA_EXCEEDED)
+		quota_exceeded_num_total++;
+	if (fail & INODE_REP_FAIL_REQUEST_FAILED)
+		request_failed_num_total++;
+	if (fail & INODE_REP_FAIL_FEWER)
+		fewer_num_total++;
+}
+
+/*
+ * PREREQUISITE: nothing (must not hold giant_lock)
+ * LOCKS: giant_lock -> (the locks of replica_check_fix()),
+ *	replica_check_ctrl_mutex,
+ *	and the locks of replica_check_priority_task()
+ *	(only if !is_priority_task)
+ * SLEEPS: yes (giant_lock, nanosleep for retry,
+ *	and the sleeps of replica_check_giant_lock() and replica_check_fix())
+ */
 static gfarm_error_t
 replica_check_fix_retry(struct replication_info *info, int is_priority_task,
 	int *stopped)
@@ -779,10 +875,12 @@ replica_check_fix_retry(struct replication_info *info, int is_priority_task,
 #define TOO_LONG_WARNING_TIMEOUT 600  /* sec. */
 	double warn_next = TOO_LONG_WARNING_TIMEOUT;
 	gfarm_error_t e;
+	int fail;
 
 	for (;;) {
+		fail = 0; /* count the result of the last try only */
 		replica_check_giant_lock();
-		e = replica_check_fix(info);
+		e = replica_check_fix(info, &fail);
 		replica_check_giant_unlock();
 		if (e != GFARM_ERR_RESOURCE_TEMPORARILY_UNAVAILABLE) {
 			break; /* success or error */
@@ -816,9 +914,17 @@ replica_check_fix_retry(struct replication_info *info, int is_priority_task,
 			warn_next += TOO_LONG_WARNING_TIMEOUT;
 		}
 	}
+	if (!is_priority_task) /* same as "file=" of replica_check_main() */
+		replica_check_count_failures(fail);
 	return (e);
 }
 
+/*
+ * PREREQUISITE: nothing (must not hold giant_lock)
+ * LOCKS: rep_prioq.mutex,
+ *	and the locks of replica_check_fix_retry() and replication_info_free()
+ * SLEEPS: yes (see replica_check_fix_retry() and replication_info_free())
+ */
 static void
 replica_check_priority_task()
 {
@@ -846,6 +952,13 @@ replica_check_priority_task()
 static gfarm_ino_t info_inum, info_table_size;
 static time_t info_time_start;
 
+/*
+ * PREREQUISITE: nothing (must not hold giant_lock)
+ * LOCKS: giant_lock -> (config_var_mutex, replica_check_ctrl_mutex),
+ *	and the locks of replica_check_priority_task(),
+ *	replica_check_fix_retry() and replication_info_free()
+ * SLEEPS: yes (see replica_check_giant_lock() and replica_check_fix_retry())
+ */
 static int
 replica_check_main_dir(gfarm_ino_t inum, gfarm_ino_t *countp, int *stopped)
 {
@@ -912,6 +1025,7 @@ replica_check_main_dir(gfarm_ino_t inum, gfarm_ino_t *countp, int *stopped)
 			e = replica_check_fix_retry(&rep_info, 0, stopped);
 			if (IS_REPLICA_CHECK_REQUIRED(e)) {
 				need_to_retry = 1; /* try again later */
+				retry_num_total++;
 				RC_LOG_DEBUG(GFARM_MSG_1003631,
 				    "replica_check_fix(): %s",
 				    gfarm_error_string(e));
@@ -927,6 +1041,12 @@ replica_check_main_dir(gfarm_ino_t inum, gfarm_ino_t *countp, int *stopped)
 
 #define ENABLE_STR(b) ((b) ? "enable" : "disable")
 
+/*
+ * PREREQUISITE: nothing (must not hold giant_lock)
+ * LOCKS: giant_lock -> config_var_mutex, config_var_mutex,
+ *	replica_check_ctrl_mutex, and the locks of replica_check_main_dir()
+ * SLEEPS: yes (see replica_check_giant_lock() and replica_check_main_dir())
+ */
 static int
 replica_check_main(void)
 {
@@ -944,6 +1064,11 @@ replica_check_main(void)
 	total_yield_time = 0;
 	req_ok_num_total = req_ok_size_total = 0;
 	remove_num_total = remove_size_total = 0;
+	lost_num_total = no_source_num_total = 0;
+	unschedulable_num_total = removing_num_total = 0;
+	unsatisfied_num_total = quota_exceeded_num_total = 0;
+	request_failed_num_total = fewer_num_total = 0;
+	retry_num_total = 0;
 	RC_LOG_INFO(GFARM_MSG_1003632, "replica_check: start");
 	RC_LOG_INFO(GFARM_MSG_1004277,
 	    "replica_check: remove=%s, reduced_log=%s",
@@ -999,6 +1124,20 @@ replica_check_main(void)
 	    (unsigned long long)remove_size_total,
 	    (long long)time_total, (float)time_total / 60 / 60,
 	    lock_sleep_time, retry_sleep_time);
+	RC_LOG_INFO(GFARM_MSG_1005874,
+	    "replica_check: unfixed files, lost=%llu, no source=%llu, "
+	    "unschedulable=%llu, being removed=%llu, unsatisfied=%llu, "
+	    "quota exceeded=%llu, request failed=%llu, fewer=%llu, "
+	    "retry=%llu",
+	    (unsigned long long)lost_num_total,
+	    (unsigned long long)no_source_num_total,
+	    (unsigned long long)unschedulable_num_total,
+	    (unsigned long long)removing_num_total,
+	    (unsigned long long)unsatisfied_num_total,
+	    (unsigned long long)quota_exceeded_num_total,
+	    (unsigned long long)request_failed_num_total,
+	    (unsigned long long)fewer_num_total,
+	    (unsigned long long)retry_num_total);
 	if (total_yield_time != 0) { /* hide undocumented unless it's set */
 		RC_LOG_INFO(GFARM_MSG_1005049,
 		    "replica_check: yield sleep=%g",
@@ -1013,7 +1152,13 @@ replica_check_main(void)
 	return (need_to_retry);
 }
 
-/* this function is called from sigs_handler() in gfmd.c */
+/*
+ * this function is called from sigs_handler() in gfmd.c
+ *
+ * PREREQUISITE: nothing (must not hold giant_lock)
+ * LOCKS: rep_prioq.mutex, giant_lock -> config_var_mutex
+ * SLEEPS: yes (see replica_check_giant_lock())
+ */
 void
 replica_check_info(void)
 {
@@ -1086,7 +1231,14 @@ replica_check_targets_init(void)
 	return (1);
 }
 
-/* do not call giant_lock() in this */
+/*
+ * do not call giant_lock() in this
+ *
+ * PREREQUISITE: replica_check_mutex
+ *	(or nothing in replica_check_init() before the thread starts)
+ * LOCKS: nothing
+ * SLEEPS: no
+ */
 static void
 replica_check_targets_add(time_t sec)
 {
@@ -1109,8 +1261,14 @@ replica_check_targets_add(time_t sec)
 #endif
 }
 
-/* do not call giant_lock() in this */
-/* next target is not deleted */
+/*
+ * do not call giant_lock() in this
+ * next target is not deleted
+ *
+ * PREREQUISITE: replica_check_mutex
+ * LOCKS: nothing
+ * SLEEPS: no
+ */
 static int
 replica_check_targets_next(struct timeval *next, const struct timeval *now,
 	int minimum_interval)
@@ -1166,6 +1324,11 @@ replica_check_targets_next(struct timeval *next, const struct timeval *now,
 	return (1);
 }
 
+/*
+ * PREREQUISITE: replica_check_mutex
+ * LOCKS: nothing
+ * SLEEPS: no
+ */
 static void
 replica_check_targets_del(void)
 {
@@ -1174,6 +1337,12 @@ replica_check_targets_del(void)
 	targets_num--;
 }
 
+/*
+ * PREREQUISITE: replica_check_mutex
+ * LOCKS: nothing
+ * SLEEPS: yes (cond_timedwait on replica_check_cond,
+ *	replica_check_mutex is released while waiting)
+ */
 static int
 replica_check_timedwait(
 	const struct timeval *tv, const struct timeval *now, const char *diag)
@@ -1190,6 +1359,13 @@ replica_check_timedwait(
 	    &ts, diag, REPLICA_CHECK_DIAG));
 }
 
+/*
+ * PREREQUISITE: nothing (must not hold giant_lock)
+ * LOCKS: config_var_mutex, replica_check_mutex
+ * SLEEPS: yes (cond_wait/cond_timedwait on replica_check_cond,
+ *	and sleep(3) for gfarm_replica_check_minimum_interval
+ *	without holding replica_check_mutex)
+ */
 static void
 replica_check_cond_wait(void)
 {
@@ -1256,6 +1432,11 @@ replica_check_cond_wait(void)
 	gfarm_mutex_unlock(&replica_check_mutex, diag, REPLICA_CHECK_DIAG);
 }
 
+/*
+ * PREREQUISITE: nothing (must not hold replica_check_mutex)
+ * LOCKS: replica_check_mutex
+ * SLEEPS: no
+ */
 static void
 replica_check_cond_signal(const char *diag, long sec)
 {
@@ -1278,6 +1459,11 @@ replica_check_cond_signal(const char *diag, long sec)
 	gfarm_mutex_unlock(&replica_check_mutex, diag, REPLICA_CHECK_DIAG);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_mutex
+ * SLEEPS: no
+ */
 void
 replica_check_start_host_up(void)
 {
@@ -1286,6 +1472,11 @@ replica_check_start_host_up(void)
 	replica_check_cond_signal(diag, 0);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: config_var_mutex, replica_check_mutex
+ * SLEEPS: no
+ */
 void
 replica_check_start_host_down(void)
 {
@@ -1296,6 +1487,11 @@ replica_check_start_host_down(void)
 	/* NOTE: execute replica_check_main() twice after restarting gfsd */
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_mutex
+ * SLEEPS: no
+ */
 void
 replica_check_start_xattr_update(void)
 {
@@ -1304,6 +1500,11 @@ replica_check_start_xattr_update(void)
 	replica_check_cond_signal(diag, 0);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_mutex
+ * SLEEPS: no
+ */
 void
 replica_check_start_move(void)
 {
@@ -1312,6 +1513,11 @@ replica_check_start_move(void)
 	replica_check_cond_signal(diag, 0);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_mutex
+ * SLEEPS: no
+ */
 void
 replica_check_start_rep_request_failed(void)
 {
@@ -1320,6 +1526,11 @@ replica_check_start_rep_request_failed(void)
 	replica_check_cond_signal(diag, 0);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_mutex
+ * SLEEPS: no
+ */
 void
 replica_check_start_rep_result_failed(void)
 {
@@ -1328,6 +1539,11 @@ replica_check_start_rep_result_failed(void)
 	replica_check_cond_signal(diag, 0);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_mutex
+ * SLEEPS: no
+ */
 void
 replica_check_start_fsngroup_modify(void)
 {
@@ -1336,6 +1552,11 @@ replica_check_start_fsngroup_modify(void)
 	replica_check_cond_signal(diag, 60);  /* 60 sec. */
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_mutex
+ * SLEEPS: no
+ */
 void
 replica_check_start_host_is_not_busy(void)
 {
@@ -1356,6 +1577,11 @@ static int replica_check_remove = DISABLE;
 static int replica_check_reduced_log = DISABLE;
 static int is_running = 0;
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_ctrl_mutex
+ * SLEEPS: no
+ */
 static int
 replica_check_is_running(void)
 {
@@ -1371,6 +1597,11 @@ replica_check_is_running(void)
 	return (is);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_ctrl_mutex
+ * SLEEPS: no
+ */
 static void
 replica_check_is_running_update(int is)
 {
@@ -1383,7 +1614,13 @@ replica_check_is_running_update(int is)
 	    REPLICA_CHECK_CTRL_DIAG);
 }
 
-/* MAINCTRL */
+/*
+ * MAINCTRL
+ *
+ * PREREQUISITE: nothing (must not hold replica_check_mutex)
+ * LOCKS: replica_check_ctrl_mutex -> replica_check_mutex
+ * SLEEPS: no
+ */
 static void
 replica_check_ctrl_set(int ctrl)
 {
@@ -1406,6 +1643,11 @@ replica_check_ctrl_set(int ctrl)
 }
 
 /* MAINCTRL */
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_ctrl_mutex
+ * SLEEPS: no
+ */
 static int
 replica_check_ctrl_enabled(void)
 {
@@ -1442,6 +1684,11 @@ replica_check_ctrl_wait(void)
 }
 #endif
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_ctrl_mutex
+ * SLEEPS: no
+ */
 static void
 replica_check_remove_set(int ctrl)
 {
@@ -1454,6 +1701,11 @@ replica_check_remove_set(int ctrl)
 	    REPLICA_CHECK_CTRL_DIAG);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_ctrl_mutex
+ * SLEEPS: no
+ */
 static int
 replica_check_remove_enabled(void)
 {
@@ -1469,6 +1721,11 @@ replica_check_remove_enabled(void)
 	return (ctrl == ENABLE);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_ctrl_mutex
+ * SLEEPS: no
+ */
 static void
 replica_check_reduced_log_set(int ctrl)
 {
@@ -1481,6 +1738,11 @@ replica_check_reduced_log_set(int ctrl)
 	    REPLICA_CHECK_CTRL_DIAG);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: replica_check_ctrl_mutex
+ * SLEEPS: no
+ */
 static int
 replica_check_reduced_log_enabled(void)
 {
@@ -1517,6 +1779,11 @@ replica_check_ctrl_string(gfarm_int32_t ctrl)
 	}
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: giant_lock -> replica_check_ctrl_mutex -> replica_check_mutex
+ * SLEEPS: yes (giant_lock, network I/O)
+ */
 gfarm_error_t
 gfm_server_replica_check_ctrl(struct peer *peer, int from_client, int skip)
 {
@@ -1584,6 +1851,11 @@ replica_check_status_target_string(gfarm_int32_t status_target)
 	}
 }
 
+/*
+ * PREREQUISITE: giant_lock (for info_time_start)
+ * LOCKS: replica_check_ctrl_mutex
+ * SLEEPS: no
+ */
 static gfarm_int32_t
 replica_check_status_mainctrl(void) {
 	gfarm_int32_t rv;
@@ -1604,6 +1876,11 @@ replica_check_status_mainctrl(void) {
 	return (rv);
 }
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: giant_lock -> replica_check_ctrl_mutex
+ * SLEEPS: yes (giant_lock, network I/O)
+ */
 gfarm_error_t
 gfm_server_replica_check_status(struct peer *peer, int from_client, int skip)
 {
@@ -1660,6 +1937,14 @@ gfm_server_replica_check_status(struct peer *peer, int from_client, int skip)
 /* workaround for #406 - obsolete replicas remain existing */
 #define DFC_SCAN_INTERVAL 21600 /* 6 hours */
 
+/*
+ * PREREQUISITE: nothing
+ * LOCKS: config_var_mutex, replica_check_ctrl_mutex,
+ *	giant_lock -> dead_file_copy_scan.mutex,
+ *	and the locks of replica_check_cond_wait(), replica_check_main(),
+ *	replica_check_priority_task() and replica_check_cond_signal()
+ * SLEEPS: yes (this is the replica_check thread main loop)
+ */
 static void *
 replica_check_thread(void *arg)
 {

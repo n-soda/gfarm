@@ -94,6 +94,8 @@
 #include "write_verify.h"
 
 #include "gfs_rdma.h"
+#include "lsan_suppressions.h"
+#include "tsan_suppressions.h"
 
 #define COMPAT_OLD_GFS_PROTOCOL
 
@@ -141,6 +143,11 @@
 #define accepting_fatal_errno(msg_no, ...) \
 	accepting_fatal_errno_full(msg_no, __FILE__, __LINE__, __func__,\
 				   __VA_ARGS__)
+
+static gfarm_uint32_t replicator_count = 0;
+
+/* sequence number for the replication */
+static gfarm_int64_t seq_num = 0;
 
 const char *program_name = "gfsd";
 
@@ -190,6 +197,10 @@ static char *listen_addrname = NULL;
 
 static int fd_usable_to_gfmd = 1;
 static int client_failover_count; /* may be use in the future implement */
+static gfarm_pid_t current_pid = 0;
+static gfarm_int32_t current_keytype;
+static size_t current_sharedkey_size;
+static char current_sharedkey[GFM_PROTO_PROCESS_KEY_LEN_SHAREDSECRET];
 
 static int shutting_down; /* set 1 at shutting down */
 
@@ -260,11 +271,6 @@ gfsd_setup_iostat(const char *name, unsigned int row)
 static void close_all_fd(struct gfp_xdr *);
 static int close_all_fd_for_process_reset(struct gfp_xdr *);
 static struct gfp_xdr *current_client = NULL;
-
-static gfarm_pid_t current_pid = 0;
-static gfarm_int32_t current_keytype;
-static size_t current_sharedkey_size;
-static char current_sharedkey[GFM_PROTO_PROCESS_KEY_LEN_SHAREDSECRET];
 
 void
 process_record(gfarm_pid_t pid, gfarm_int32_t keytype,
@@ -651,6 +657,51 @@ failover_notified(int do_logging, const char *diag)
 	    do_logging, "failover", diag);
 }
 
+/*
+ * discard failover notifications which have already arrived,
+ * because reconnecting to gfmd handles them.
+ * otherwise, the pending notification causes another reconnection
+ * after GFS_PROTO_PROCESS_RESET, and invalidates the process reset.
+ */
+static void
+failover_notify_drain(const char *diag)
+{
+	int rv;
+#ifdef HAVE_POLL
+	struct pollfd fds;
+#else /* !HAVE_POLL */
+	fd_set fds;
+	struct timeval t;
+#endif /* !HAVE_POLL */
+
+	if (!USING_PIPE_FOR_FAILOVER_SIGNAL(my_type) ||
+	    failover_notify_recv_fd == -1)
+		return;
+#ifndef HAVE_POLL
+	if (failover_notify_recv_fd >= FD_SETSIZE)
+		fatal(GFARM_MSG_1005870,
+		    "too big descriptor: failover_fd:%d exceeds %d",
+		    failover_notify_recv_fd, FD_SETSIZE);
+#endif /* !HAVE_POLL */
+	for (;;) {
+#ifdef HAVE_POLL
+		fds.fd = failover_notify_recv_fd;
+		fds.events = POLLIN;
+		rv = poll(&fds, 1, 0);
+#else /* !HAVE_POLL */
+		FD_ZERO(&fds);
+		FD_SET(failover_notify_recv_fd, &fds);
+		t.tv_sec = t.tv_usec = 0;
+		rv = select(failover_notify_recv_fd + 1, &fds, NULL, NULL, &t);
+#endif /* !HAVE_POLL */
+		if (rv == -1 && (errno == EINTR || errno == EAGAIN))
+			continue;
+		if (rv <= 0)
+			break;
+		failover_notified(debug_mode, diag);
+	}
+}
+
 static int
 sleep_or_wait_failover_recv_fd(int seconds)
 {
@@ -907,6 +958,7 @@ reconnect_gfm_server_for_failover(const char *diag)
 
 	gflog_notice(GFARM_MSG_1003348,
 	    "%s: gfmd may be failed over, try to reconnecting", diag);
+	failover_notify_drain(diag);
 	free_gfm_server();
 	if ((e = connect_gfm_server(diag))
 	    != GFARM_ERR_NO_ERROR) {
@@ -1382,6 +1434,9 @@ gfs_server_process_set(struct gfp_xdr *client)
 		    diag, keylen, sizeof(sharedkey));
 		e = GFARM_ERR_INVALID_ARGUMENT;
 	} else if (gfm_client_process_is_set(gfm_server)) {
+		gflog_debug(GFARM_MSG_1005822,
+		    "%s: process is already set: pid=%lld",
+		    diag, (long long)current_pid);
 		if (process_is(pid, keytype, keylen, sharedkey)) {
 			e = GFARM_ERR_NO_ERROR;
 		} else {
@@ -1394,9 +1449,12 @@ gfs_server_process_set(struct gfp_xdr *client)
 		gflog_debug(GFARM_MSG_1003400,
 		    "gfm_client_process_set: %s", gfarm_error_string(e));
 	} else {
+		current_pid = pid;
 		process_record(pid, keytype, keylen, sharedkey);
 		(void)gfarm_proctitle_set("client/%lld %s",
 		    (long long)pid, gflog_get_auxiliary_info());
+		gflog_debug(GFARM_MSG_1005823, "%s: pid=%lld",
+		    diag, (long long)current_pid);
 	}
 
 	gfs_server_put_reply(client, diag, e, "");
@@ -1416,7 +1474,10 @@ gfs_server_process_reset(struct gfp_xdr *client)
 	gfs_server_get_request(client, diag,
 	    "ibli", &keytype, sizeof(sharedkey), &keylen, sharedkey, &pid,
 	    &failover_count);
-	client_failover_count = failover_count;
+	gflog_debug(GFARM_MSG_1005824,
+	    "%s: pid=%lld->%lld, failover_count=%d->%d",
+	    diag, (long long)current_pid, (long long)pid,
+	    failover_count, client_failover_count);
 
 	if (keylen > sizeof(sharedkey)) {
 		gflog_error(GFARM_MSG_UNFIXED,
@@ -1435,15 +1496,23 @@ gfs_server_process_reset(struct gfp_xdr *client)
 		failedover = close_all_fd_for_process_reset(client);
 
 		for (i = 0; i < 2; ++i) {
-			e = gfm_client_process_set(gfm_server, keytype, sharedkey,
-			    keylen, pid);
+			e = gfm_client_process_set(gfm_server,
+			    keytype, sharedkey, keylen, pid);
 			if (e == GFARM_ERR_NO_ERROR) {
+				client_failover_count = failover_count;
+				current_pid = pid;
 				fd_usable_to_gfmd = 1;
 				(void)gfarm_proctitle_set("client/%lld %s",
 				    (long long)pid, gflog_get_auxiliary_info());
 				break;
 			}
 			if (e == GFARM_ERR_ALREADY_EXISTS) {
+				gflog_debug(GFARM_MSG_1005825, "%s: "
+				    "pid=%lld->%lld failover_count=%d->%d: %s",
+				    diag,
+				    (long long)current_pid, (long long)pid,
+				    failover_count, client_failover_count,
+				    gfarm_error_string(e));
 				if ((e = gfm_client_process_free(gfm_server))
 				    != GFARM_ERR_NO_ERROR) {
 					gflog_error(GFARM_MSG_1004113,
@@ -1452,8 +1521,11 @@ gfs_server_process_reset(struct gfp_xdr *client)
 				}
 				continue;
 			}
-			gflog_notice(GFARM_MSG_1003401,
-			    "gfm_client_process_set: %s", gfarm_error_string(e));
+			gflog_notice(GFARM_MSG_UNFIXED,
+			    "%s: pid=%lld->%lld failover_count=%d->%d: %s",
+			    diag, (long long)current_pid, (long long)pid,
+			    failover_count, client_failover_count,
+			    gfarm_error_string(e));
 			if (!IS_CONNECTION_ERROR(e))
 				break;
 			/* gfmd failed over after close_all_fd() */
@@ -1462,14 +1534,19 @@ gfs_server_process_reset(struct gfp_xdr *client)
 				failedover = 1;
 			}
 		}
-#if 0 /* currently, no need to tell the failedover flag to the client */
-		if (failedover && e == GFARM_ERR_NO_ERROR)
-			e = some other code,
-			    instead of GFARM_ERR_GFMD_FAILED_OVER;
-#else
-		(void)failedover;
-#endif
+		gflog_notice(GFARM_MSG_1005826,
+		    "%s: pid=%lld->%lld failover_count=%d->%d: %s",
+		    diag, (long long)current_pid, (long long)pid,
+		    failover_count, client_failover_count,
+		    gfarm_error_string(e));
 	}
+#if 0 /* currently, no need to tell the failedover flag to the client */
+	if (failedover && e == GFARM_ERR_NO_ERROR)
+		e = some other code,
+		    instead of GFARM_ERR_GFMD_FAILED_OVER;
+#else
+	(void)failedover;
+#endif
 	gfs_server_put_reply(client, diag, e, "");
 }
 
@@ -2306,7 +2383,7 @@ gfsd_copy_file(int fd, gfarm_ino_t inum, gfarm_uint64_t gen, const char *diag,
 	if (sz == -1 && e == GFARM_ERR_NO_ERROR)
 		e = gfarm_errno_to_error(errno);
 	close(dst);
-	if (*pathp != NULL)
+	if (pathp != NULL)
 		*pathp = path;
 	else
 		free(path);
@@ -2350,7 +2427,7 @@ gfm_client_compound_put_fd_result(struct gfp_xdr *client, gfarm_int32_t net_fd,
 		    diag, gfarm_error_string(e));
 	else if ((e = gfm_client_put_fd_result(gfm_server))
 	    != GFARM_ERR_NO_ERROR)
-		gflog_put_fd_problem(GFARM_MSG_UNFIXED, client, e,
+		gflog_put_fd_problem(GFARM_MSG_1005755, client, e,
 		    "gfmd protocol: put_fd_result fd=%d error on %s: %s",
 		    net_fd, diag, gfarm_error_string(e));
 
@@ -2630,6 +2707,10 @@ gfs_server_open_common(struct gfp_xdr *client, const char *diag,
 		}
 	}
 
+	if (debug_mode)
+		gflog_debug(GFARM_MSG_1005827, "%s: pid=%lld fd=%d: %s",
+		    diag, (long long)current_pid, net_fd,
+		    gfarm_error_string(e));
 	gfs_server_put_reply(client, diag, e, "");
 	return (e);
 }
@@ -2679,11 +2760,14 @@ gfarm_error_t
 close_request(struct file_entry *fe)
 {
 	if (fe->flags & FILE_FLAG_WRITTEN) {
+gflog_info(GFARM_MSG_UNFIXED, "close_write_v2_8 request pid=%lld fd=%zd", (long long)current_pid, fe-file_table);
 		return (gfm_client_close_write_v2_8_request(gfm_server));
 	} else if (fe->flags & FILE_FLAG_READ) {
+gflog_info(GFARM_MSG_UNFIXED, "close_read request pid=%lld fd=%zd", (long long)current_pid, fe-file_table);
 		return (gfm_client_close_read_request(gfm_server,
 		    (gfarm_int64_t)fe->atime, (gfarm_int32_t)fe->atimensec));
 	} else {
+gflog_info(GFARM_MSG_UNFIXED, "close request pid=%lld fd=%zd", (long long)current_pid, fe-file_table);
 		return (gfm_client_close_request(gfm_server));
 	}
 }
@@ -2692,9 +2776,11 @@ gfarm_error_t
 fhclose_request(struct file_entry *fe)
 {
 	if (fe->flags & FILE_FLAG_WRITTEN) {
+gflog_info(GFARM_MSG_UNFIXED, "fhclose_write_v2_8 request pid=%lld fd=%zd", (long long)current_pid, fe-file_table);
 		return (gfm_client_fhclose_write_v2_8_request(gfm_server,
 		    fe->ino, fe->gen));
 	} else if (fe->flags & FILE_FLAG_READ) {
+gflog_info(GFARM_MSG_UNFIXED, "fhclose_read request pid=%lld fd=%zd", (long long)current_pid, fe-file_table);
 		return (gfm_client_fhclose_read_request(gfm_server,
 		    fe->ino, fe->gen,
 		    (gfarm_int64_t)fe->atime, (gfarm_int32_t)fe->atimensec));
@@ -2829,6 +2915,7 @@ close_result(struct file_entry *fe, gfarm_int32_t *gen_update_result_p)
 	if (fe->flags & FILE_FLAG_WRITTEN) {
 		e = gfm_client_close_write_v2_8_result(gfm_server,
 		    &flags, &old_gen, &new_gen);
+gflog_info(GFARM_MSG_UNFIXED, "close_write_v2_8 result pid=%lld fd=%zd: %s", (long long)current_pid, fe-file_table, gfarm_error_string(e));
 		if (e == GFARM_ERR_NO_ERROR &&
 		    (flags & GFM_PROTO_CLOSE_WRITE_GENERATION_UPDATE_NEEDED))
 			*gen_update_result_p = update_local_file_generation(
@@ -2858,6 +2945,7 @@ fhclose_result(struct file_entry *fe, gfarm_uint64_t *cookie_p,
 	if (fe->flags & FILE_FLAG_WRITTEN) {
 		e = gfm_client_fhclose_write_v2_8_result(gfm_server,
 		    &flags, &old_gen, &new_gen, cookie_p);
+gflog_info(GFARM_MSG_UNFIXED, "fhclose_write_v2_8 result fd=%zd: %s", fe-file_table, gfarm_error_string(e));
 		if (e == GFARM_ERR_NO_ERROR &&
 		    (flags & GFM_PROTO_CLOSE_WRITE_GENERATION_UPDATE_NEEDED))
 			*gen_update_result_p = update_local_file_generation(
@@ -2945,7 +3033,7 @@ is_not_modified(struct gfp_xdr *client, gfarm_int32_t fd, const char *diag)
 		    diag, gfarm_error_string(e));
 	else if ((e = gfm_client_compound_put_fd_result(client, fd, diag))
 	    != GFARM_ERR_NO_ERROR)
-		gflog_put_fd_problem(GFARM_MSG_UNFIXED, client, e,
+		gflog_put_fd_problem(GFARM_MSG_1005756, client, e,
 		    "%s: compound_put_fd_result fd=%d: %s",
 		    diag, fd, gfarm_error_string(e));
 	else if ((e = gfm_client_cksum_get_result(gfm_server, &cksum_type,
@@ -3130,7 +3218,7 @@ close_fd(struct gfp_xdr *client, gfarm_int32_t fd, struct file_entry *fe,
 		    "%s close request: %s", diag, gfarm_error_string(e));
 	else if ((e = gfm_client_compound_put_fd_result(client, fd, diag))
 	    != GFARM_ERR_NO_ERROR)
-		gflog_put_fd_problem(GFARM_MSG_UNFIXED, client, e,
+		gflog_put_fd_problem(GFARM_MSG_1005757, client, e,
 		    "%s compound_put_fd_result fd=%d: %s",
 		    diag, fd, gfarm_error_string(e));
 	else if ((fe->flags & (FILE_FLAG_DIGEST_FINISH|FILE_FLAG_DIGEST_AVAIL|
@@ -3195,7 +3283,7 @@ close_fd(struct gfp_xdr *client, gfarm_int32_t fd, struct file_entry *fe,
 			    diag, gfarm_error_string(e2));
 		else if ((e2 = gfm_client_compound_put_fd_result(client,
 		    fd, diag)) != GFARM_ERR_NO_ERROR)
-			gflog_put_fd_problem(GFARM_MSG_UNFIXED, client, e2,
+			gflog_put_fd_problem(GFARM_MSG_1005758, client, e2,
 			    "%s compound_put_fd_result fd=%d: %s",
 			    diag, fd, gfarm_error_string(e2));
 		else if ((fe->flags &
@@ -3327,17 +3415,28 @@ close_fd_somehow(struct gfp_xdr *client,
 	} else {
 
 		if (fd_usable_to_gfmd) {
-			while ((e = close_fd(client, fd, fe, diag)) ==
-			    GFARM_ERR_READ_ONLY_FILE_SYSTEM) {
-				gflog_info(GFARM_MSG_1005225,
-				    "close_write: inode %llu:%llu waiting "
-				    "for %d seconds until read_only disabled",
-				    (long long)fe->ino, (long long)fe->gen,
-				    gfarm_spool_server_read_only_retry_interval
-				    );
-				gfarm_sleep(
-				    gfarm_spool_server_read_only_retry_interval
-				    );
+			for (;;) {
+				while ((e = close_fd(client, fd, fe, diag)) ==
+				    GFARM_ERR_READ_ONLY_FILE_SYSTEM) {
+					gflog_info(GFARM_MSG_1005225,
+					    "close_write: "
+					    "inode %llu:%llu waiting "
+					    "for %d seconds until "
+					    "read_only disabled",
+					    (long long)fe->ino,
+					    (long long)fe->gen,
+					    gfarm_spool_server_read_only_retry_interval);
+					gfarm_sleep(
+					    gfarm_spool_server_read_only_retry_interval);
+				}
+				if (IS_CONNECTION_ERROR(e)) {
+					reconnect_gfm_server_for_failover(
+					    "close_fd_somehow/close_fd");
+					failedover = 1;
+					if (fd_usable_to_gfmd)
+						continue;
+				}
+				break;
 			}
 			if (IS_CONNECTION_ERROR(e)) {
 				/* fd_usable_to_gfmd will be set to 0 */
@@ -3345,7 +3444,7 @@ close_fd_somehow(struct gfp_xdr *client,
 				    "close_fd_somehow/close_fd");
 				failedover = 1;
 			} else if (e != GFARM_ERR_NO_ERROR) {
-				gflog_put_fd_problem(GFARM_MSG_UNFIXED,
+				gflog_put_fd_problem(GFARM_MSG_1005759,
 				    client, e, "close_fd fd=%d: %s",
 				    fd, gfarm_error_string(e));
 			}
@@ -3440,6 +3539,9 @@ gfs_server_close(struct gfp_xdr *client)
 
 	gfs_server_get_request(client, diag, "i", &fd);
 	e = close_fd_somehow(client, fd, 0, diag);
+	if (debug_mode && e != GFARM_ERR_NO_ERROR)
+		gflog_debug(GFARM_MSG_1005828, "%s: pid=%lld fd=%d: %s",
+		    diag, (long long)current_pid, fd, gfarm_error_string(e));
 	gfs_server_put_reply(client, diag, e, "");
 }
 
@@ -3546,6 +3648,9 @@ gfs_server_pwrite(struct gfp_xdr *client)
 	    &fd, sizeof(buffer), &size, buffer, &offset);
 
 	if (!fd_usable_to_gfmd) {
+		gflog_debug(GFARM_MSG_1005829,
+		    "%s: pid=%lld fd=%d: gfmd failed over",
+		    diag, (long long)current_pid, fd);
 		gfs_server_put_reply(client, diag, GFARM_ERR_GFMD_FAILED_OVER,
 		    "");
 		return;
@@ -3600,6 +3705,9 @@ gfs_server_pwrite(struct gfp_xdr *client)
 		fe->write_size += rv;
 		fe->write_time += gfarm_timerval_sub(&t2, &t1));
 reply:
+	if (save_errno != 0 && debug_mode)
+		gflog_debug(GFARM_MSG_1005830, "%s: pid=%lld fd=%d: %s",
+		    diag, (long long)current_pid, fd, strerror(save_errno));
 	gfs_server_put_reply_with_errno(client, diag, save_errno,
 	    "i", (gfarm_int32_t)rv);
 }
@@ -3624,6 +3732,9 @@ gfs_server_write(struct gfp_xdr *client)
 	    &fd, sizeof(buffer), &size, buffer);
 
 	if (!fd_usable_to_gfmd) {
+		gflog_debug(GFARM_MSG_1005831,
+		    "%s: pid=%lld fd=%d: gfmd failed over",
+		    diag, (long long)current_pid, fd);
 		gfs_server_put_reply(client, diag, GFARM_ERR_GFMD_FAILED_OVER,
 		    "");
 		return;
@@ -3677,6 +3788,9 @@ gfs_server_write(struct gfp_xdr *client)
 		fe->write_size += rv;
 		fe->write_time += gfarm_timerval_sub(&t2, &t1));
 
+	if (save_errno != 0 && debug_mode)
+		gflog_debug(GFARM_MSG_1005832, "%s: pid=%lld fd=%d: %s",
+		    diag, (long long)current_pid, fd, strerror(save_errno));
 	gfs_server_put_reply_with_errno(client, diag, save_errno,
 	    "ill", (gfarm_int32_t)rv, written_offset, total_file_size);
 }
@@ -3779,6 +3893,9 @@ gfs_server_bulkwrite(struct gfp_xdr *client)
 	gfs_server_get_request(client, diag, "il", &fd, &offset);
 
 	if (!fd_usable_to_gfmd) {
+		gflog_debug(GFARM_MSG_1005833,
+		    "%s: pid=%lld fd=%d: gfmd failed over",
+		    diag, (long long)current_pid, fd);
 		gfs_server_put_reply(client, diag, GFARM_ERR_GFMD_FAILED_OVER,
 		    "");
 		return;
@@ -3790,6 +3907,9 @@ gfs_server_bulkwrite(struct gfp_xdr *client)
 		e = GFARM_ERR_INVALID_ARGUMENT;
 	else
 		e = GFARM_ERR_NO_ERROR;
+	if (e != GFARM_ERR_NO_ERROR && debug_mode)
+		gflog_debug(GFARM_MSG_1005834, "%s: pid=%lld fd=%d: %s",
+		    diag, (long long)current_pid, fd, gfarm_error_string(e));
 	e2 = gfp_xdr_send(client, "i", (gfarm_int32_t)e);
 	if (e2 == GFARM_ERR_NO_ERROR)
 		e2 = gfp_xdr_flush(client);
@@ -3840,6 +3960,10 @@ gfs_server_bulkwrite(struct gfp_xdr *client)
 			fe->write_time += gfarm_timerval_sub(&t2, &t1);
 		);
 
+		if (e != GFARM_ERR_NO_ERROR && debug_mode)
+			gflog_debug(GFARM_MSG_1005835,
+			    "%s: pid=%lld fd=%d: %s", diag,
+			    (long long)current_pid, fd, gfarm_error_string(e));
 		gfs_server_put_reply(client, diag,
 		    e != GFARM_ERR_NO_ERROR ? e : dst_err, "l",
 		    (gfarm_int64_t)written);
@@ -4109,7 +4233,7 @@ replica_adding(struct gfp_xdr *client, gfarm_int32_t net_fd, char *src_host,
 		    diag, request, gfarm_error_string(e));
 	else if ((e = gfm_client_compound_put_fd_result(client, net_fd, diag))
 	    != GFARM_ERR_NO_ERROR)
-		gflog_put_fd_problem(GFARM_MSG_UNFIXED, client, e,
+		gflog_put_fd_problem(GFARM_MSG_1005760, client, e,
 		    "%s: compound_put_fd_result request=%s fd=%d: %s",
 		    diag, request, net_fd, gfarm_error_string(e));
 	else if ((e = gfm_client_replica_adding_cksum_result(gfm_server,
@@ -4166,7 +4290,7 @@ replica_added(struct gfp_xdr *client, gfarm_int32_t net_fd,
 		    diag, request, gfarm_error_string(e));
 	else if ((e = gfm_client_compound_put_fd_result(client, net_fd, diag))
 	    != GFARM_ERR_NO_ERROR)
-		gflog_put_fd_problem(GFARM_MSG_UNFIXED, client, e,
+		gflog_put_fd_problem(GFARM_MSG_1005761, client, e,
 		    "%s: compound_put_fd_result request=%s fd=%d: %s",
 		    diag, request, net_fd, gfarm_error_string(e));
 	else if ((e = gfm_client_replica_added_result(gfm_server))
@@ -4704,10 +4828,21 @@ gfs_async_server_status(struct gfp_xdr *conn, gfp_xdr_xid_t xid, size_t size,
 
 static struct gfarm_hash_table *replication_queue_set = NULL;
 
+struct replicator {
+	int write_fd;
+	int read_fd;
+	int busy;
+	int alive;
+	pid_t pid;
+};
+
 /* per source-host queue */
 struct replication_queue_data {
 	struct replication_request *head;
 	struct replication_request **tail;
+
+	/* a child process for replication */
+	struct replicator *replicator;
 };
 
 gfarm_error_t
@@ -4732,10 +4867,16 @@ replication_queue_lookup(const char *hostname, int port,
 	if (created) {
 		qd->head = NULL;
 		qd->tail = &qd->head;
+		qd->replicator = NULL;
 	}
 	*qp = q;
 	return (GFARM_ERR_NO_ERROR);
 }
+
+enum replicator_command {
+	REPLICATION,
+	EXIT
+};
 
 struct replication_request {
 	/* only used when actual replication is ongoing */
@@ -4762,16 +4903,16 @@ struct replication_request {
 
 	/* only used in case of GFS_PROTO_REPLICATION_CKSUM_REQUEST */
 	gfarm_uint64_t filesize;
-	char *cksum_type;
+	char cksum_type[GFM_PROTO_CKSUM_MAXLEN];
 	size_t cksum_len;
 	char cksum[GFM_PROTO_CKSUM_MAXLEN];
 	gfarm_uint32_t cksum_request_flags;
 
 	/* the followings are only used when actual replication is ongoing */
-	struct gfs_connection *src_gfsd;
-	int file_fd, pipe_fd;
-	pid_t pid;
+	gfarm_int64_t seq_num;
 
+	/* replication request or exit request to a child process*/
+	gfarm_uint32_t command;
 };
 
 /* dummy header of doubly linked circular list */
@@ -4797,9 +4938,10 @@ union replication_results {
 
 /* error codes are returned by *res */
 static void
-replica_receive(struct gfarm_hash_entry *q, struct replication_request *rep,
+replica_receive(struct replication_request *rep,
 	struct gfs_connection *src_gfsd, int local_fd,
-	union replication_results *res,	const char *diag)
+	union replication_results *res,
+	const char *host, int port, const char *diag)
 {
 	gfarm_int32_t conn_err;
 	gfarm_int32_t src_err = GFARM_ERR_NO_ERROR;
@@ -4852,7 +4994,7 @@ replica_receive(struct gfarm_hash_entry *q, struct replication_request *rep,
 		gflog_notice(GFARM_MSG_1004234,
 		    "%s: %s %lld:%lld from %s:%d: %s", diag, issue_diag,
 		    (long long)rep->ino, (long long)rep->gen,
-		    gfp_conn_hash_hostname(q), gfp_conn_hash_port(q),
+		    host, port,
 		    gfarm_error_string(conn_err));
 	} else if (src_err != GFARM_ERR_NO_ERROR ||
 	    dst_err != GFARM_ERR_NO_ERROR) {
@@ -4860,7 +5002,7 @@ replica_receive(struct gfarm_hash_entry *q, struct replication_request *rep,
 		gflog_notice(GFARM_MSG_1004235,
 		    "%s: %s %lld:%lld from %s:%d: %s/%s", diag, issue_diag,
 		    (long long)rep->ino, (long long)rep->gen,
-		    gfp_conn_hash_hostname(q), gfp_conn_hash_port(q),
+		    host, port,
 		    gfarm_error_string(src_err),
 		    gfarm_error_string(dst_err));
 	} else if (md_ctx != NULL) { /* no error case */
@@ -4870,7 +5012,7 @@ replica_receive(struct gfarm_hash_entry *q, struct replication_request *rep,
 		    src_cksum_len, src_cksum,
 		    md_strlen, md_string,
 		    diag, issue_diag, rep->ino, rep->gen,
-		    gfp_conn_hash_hostname(q), gfp_conn_hash_port(q));
+		    host, port);
 	}
 
 	if (conn_err == GFARM_ERR_NO_ERROR &&
@@ -4909,7 +5051,7 @@ replica_receive(struct gfarm_hash_entry *q, struct replication_request *rep,
 		gflog_error(GFARM_MSG_1003514,
 		    "%s: %s %lld:%lld from %s:%d: close: %s", diag, issue_diag,
 		    (long long)rep->ino, (long long)rep->gen,
-		    gfp_conn_hash_hostname(q), gfp_conn_hash_port(q),
+		    host, port,
 		    strerror(save_errno));
 		if (dst_err == GFARM_ERR_NO_ERROR)
 			dst_err = gfarm_errno_to_error(save_errno);
@@ -4936,26 +5078,206 @@ replica_receive(struct gfarm_hash_entry *q, struct replication_request *rep,
 	}
 }
 
+void
+replicator_main(int req_fd, int res_fd,
+	const char *host, int port,
+	const char *user,
+	struct sockaddr *peer_addr,
+	const char *diag)
+{
+    gfarm_error_t e;
+    struct gfs_connection *gfs_server = NULL;
+
+	gflog_debug(GFARM_MSG_1005836,
+		"%s: connecting to %s:%d as %s",
+		diag, host, port, user);
+
+    e = gfs_client_connect(host, port, user, peer_addr, &gfs_server);
+    if (e != GFARM_ERR_NO_ERROR) {
+		size_t sz;
+		ssize_t rv;
+		union replication_results res;
+
+		gflog_notice(GFARM_MSG_1005837,
+			"connect to %s:%d failed: %s",
+			host, port, gfarm_error_string(e));
+
+		res.recv.e.src_errcode = e;
+		res.recv.e.dst_errcode = GFARM_ERR_NO_ERROR;
+
+		sz = sizeof(res.recv);
+		rv = write(res_fd, &res, sz);
+
+		if (rv < 0) {
+			gflog_error(GFARM_MSG_1005838,
+				"write error: %s", strerror(errno));
+		} else if (rv != sz) {
+			gflog_error(GFARM_MSG_1005839,
+				"partial write: %zd < %zu", rv, sz);
+		}
+
+		_exit(1);
+    }
+
+    for (;;) {
+		gflog_debug(GFARM_MSG_1005840,
+			"%s: waiting for replication request from %s:%d",
+			diag, host, port);
+
+		gfarm_int32_t dst_err = GFARM_ERR_NO_ERROR;
+		struct replication_request req;
+		union replication_results res;
+		char *local_path = NULL;
+		int local_fd = -1, save_errno;
+		size_t sz;
+		ssize_t rv;
+
+		rv = read(req_fd, &req, sizeof(req));
+		if (rv == 0) {
+			break;
+		}
+
+		if (rv < 0) {
+			if (errno == EINTR)
+				continue;
+			gflog_error(GFARM_MSG_1005841,
+				"read error: %s", strerror(errno));
+			break;
+		}
+
+		if (rv != sizeof(req)) {
+			gflog_error(GFARM_MSG_1005842,
+				"partial read");
+			break;
+		}
+
+		gflog_debug(GFARM_MSG_1005843,
+			"%s: received replication request for"
+			" %lld:%lld from %s:%d",
+			diag, (long long)req.ino, (long long)req.gen,
+			host, port);
+
+		memset(&res, 0, sizeof(res));
+		res.recv.e.src_errcode = GFARM_ERR_NO_ERROR;
+		res.recv.e.dst_errcode = GFARM_ERR_NO_ERROR;
+
+		if (req.command == EXIT) {
+			break;
+		}
+
+		if (req.command != REPLICATION) {
+			gflog_warning(GFARM_MSG_1005844,
+				"unknown command: %u", req.command);
+			continue;
+		}
+
+		gflog_debug(GFARM_MSG_1005845,
+			"%s: replication request for %lld:%lld from %s:%d",
+			diag, (long long)req.ino, (long long)req.gen,
+			host, port);
+
+		/* open local file for receiving replica */
+		gfsd_local_path(req.ino, req.gen, diag, &local_path);
+		local_fd = open_data(local_path, O_WRONLY|O_CREAT|O_TRUNC);
+
+		if (local_fd == -1) {
+			save_errno = errno;
+			dst_err = gfarm_errno_to_error(save_errno);
+			gflog_error(GFARM_MSG_1002182,
+				"%s: cannot open local file for %lld:%lld: %s",
+				diag, (long long)req.ino, (long long)req.gen,
+				strerror(save_errno));
+		} else if (!confirm_local_path(req.ino, req.gen, diag)) {
+			dst_err = GFARM_ERR_INTERNAL_ERROR;
+			gflog_error(GFARM_MSG_1004499,
+				"%s: %lld:%lld: race detected",
+				diag, (long long)req.ino, (long long)req.gen);
+		}
+
+		if (dst_err == GFARM_ERR_NO_ERROR) {
+			replica_receive(&req, gfs_server, local_fd,
+				&res, host, port, diag);
+			local_fd = -1;
+		} else {
+			res.recv.e.dst_errcode = dst_err;
+
+			if (local_fd >= 0) {
+				close(local_fd);
+				local_fd = -1;
+			}
+		}
+
+		sz = req.handling_cksum_protocol ?
+			sizeof(res.recv_cksum) : sizeof(res.recv);
+
+		rv = write(res_fd, &res, sz);
+		if (rv < 0) {
+			gflog_error(GFARM_MSG_1005846,
+				"write error: %s", strerror(errno));
+			break;
+		} else if (rv != sz) {
+			gflog_error(GFARM_MSG_1005847,
+				"%s: partial write: %zd < %zu", diag, rv, sz);
+			break;
+		}
+    }
+
+    if (gfs_server != NULL)
+		gfs_client_connection_free(gfs_server);
+
+    _exit(0);
+}
+
+static void
+replicator_destroy(struct replication_queue_data *qd)
+{
+	int status;
+	pid_t pid;
+
+	if (qd->replicator == NULL)
+		return;
+
+	qd->replicator->alive = 0;
+
+	pid = waitpid(qd->replicator->pid, &status, WNOHANG);
+	if (pid == -1) {
+		gflog_warning(GFARM_MSG_1002303,
+		    "replication: child %d: %s",
+		    (int)qd->replicator->pid, strerror(errno));
+	} else if (pid > 0) {
+		gfarm_iostat_clear_id(qd->replicator->pid, 0);
+	}
+
+	close(qd->replicator->read_fd);
+	close(qd->replicator->write_fd);
+
+	free(qd->replicator);
+	qd->replicator = NULL;
+
+	if (replicator_count > 0)
+		--replicator_count;
+}
+
 /* returns gfmd_err */
 gfarm_error_t
-try_replication(struct gfp_xdr *conn, struct gfarm_hash_entry *q,
-	gfarm_error_t *conn_errp, gfarm_error_t *dst_errp)
+try_replication(struct gfp_xdr *conn, struct gfarm_hash_entry *q)
 {
-	gfarm_int32_t conn_err = GFARM_ERR_NO_ERROR;
+	gfarm_int32_t e = GFARM_ERR_NO_ERROR;
 	gfarm_int32_t dst_err = GFARM_ERR_NO_ERROR;
+	gfarm_int32_t remove_head = 0;
 	struct replication_queue_data *qd = gfarm_hash_entry_data(q);
 	struct replication_request *rep = qd->head;
-	char *path;
-	struct gfs_connection *src_gfsd;
-	int fds[2];
+	int p2c[2], c2p[2];
 	pid_t pid = -1; /* == GFS_PROTO_REPLICATION_HANDLE_INVALID */
-	int local_fd, save_errno;
-	size_t sz;
-	ssize_t rv;
-	union replication_results res;
 	const char *diag = rep->handling_cksum_protocol ?
 	    "GFS_PROTO_REPLICATION_CKSUM_REQUEST" :
 	    "GFS_PROTO_REPLICATION_REQUEST";
+
+	gflog_debug(GFARM_MSG_1005848,
+		"try replication for %s:%d: ino=%lld, gen=%lld, seq_num=%lld",
+		gfp_conn_hash_hostname(q), gfp_conn_hash_port(q),
+		(long long)rep->ino, (long long)rep->gen,
+		(long long)rep->seq_num);
 
 	/*
 	 * XXX FIXME:
@@ -4963,181 +5285,224 @@ try_replication(struct gfp_xdr *conn, struct gfarm_hash_entry *q,
 	 * the remote gfsd (or its kernel) can block this backchannel gfsd.
 	 * See http://sourceforge.net/apps/trac/gfarm/ticket/130
 	 */
-	gfsd_local_path(rep->ino, rep->gen, diag, &path);
-	local_fd = open_data(path, O_WRONLY|O_CREAT|O_TRUNC);
-	save_errno = errno;
-	free(path);
-	if (local_fd == -1) {
-		dst_err = gfarm_errno_to_error(save_errno);
-		gflog_error(GFARM_MSG_1002182,
-		    "%s: cannot open local file for %lld:%lld: %s", diag,
-		    (long long)rep->ino, (long long)rep->gen,
-		    strerror(save_errno));
-	} else if (!confirm_local_path(rep->ino, rep->gen, diag)) {
-		dst_err = GFARM_ERR_INTERNAL_ERROR;
-		gflog_error(GFARM_MSG_1004499, "%s: %lld:%lld: race detected",
-		    diag, (long long)rep->ino, (long long)rep->gen);
-		close(local_fd);
-	} else if ((conn_err = gfs_client_connection_acquire_by_host(
-	    gfm_server, gfp_conn_hash_hostname(q), gfp_conn_hash_port(q),
-	    &src_gfsd, listen_addrname)) != GFARM_ERR_NO_ERROR) {
-		gflog_notice(GFARM_MSG_1002184, "%s: connecting to %s:%d: %s",
-		    diag,
-		    gfp_conn_hash_hostname(q), gfp_conn_hash_port(q),
-		    gfarm_error_string(conn_err));
-		close(local_fd);
-	} else if (pipe(fds) == -1) {
-		dst_err = gfarm_errno_to_error(errno);
-		gflog_error(GFARM_MSG_1002185, "%s: cannot create pipe: %s",
-		    diag, strerror(errno));
-		gfs_client_connection_free(src_gfsd);
-		close(local_fd);
-#ifndef HAVE_POLL /* i.e. use select(2) */
-	} else if (fds[0] >= FD_SETSIZE) { /* for select(2) */
-		dst_err = GFARM_ERR_TOO_MANY_OPEN_FILES;
-		gflog_error(GFARM_MSG_1002186, "%s: cannot select %d: %s",
-		    diag, fds[0], gfarm_error_string(dst_err));
-		close(fds[0]);
-		close(fds[1]);
-		gfs_client_connection_free(src_gfsd);
-		close(local_fd);
-#endif
-	} else if ((pid = do_fork(type_replication)) == 0) { /* child */
-		close(fds[0]);
+	if (qd->replicator == NULL || !qd->replicator->alive) {
+		char *user = strdup(gfm_client_username(gfm_server));
+		struct sockaddr peer_addr;
 
-		(void)gfarm_proctitle_set(
-		    "replication %s", gfp_conn_hash_hostname(q));
+		gflog_debug(GFARM_MSG_1005849,
+			"create child process for replication for %s:%d: "
+			"ino=%lld, gen=%lld, seq_num=%lld",
+			gfp_conn_hash_hostname(q), gfp_conn_hash_port(q),
+			(long long)rep->ino, (long long)rep->gen,
+			(long long)rep->seq_num);
 
-		memset(&res, 0, sizeof(res)); /* to shut up valgrind */
-		replica_receive(q, rep, src_gfsd, local_fd, &res, diag);
-
-		sz = rep->handling_cksum_protocol ?
-		    sizeof(res.recv_cksum) : sizeof(res.recv);
-		if ((rv = write(fds[1], &res, sz)) == -1)
-			gflog_notice(GFARM_MSG_1002188, "%s: write pipe: %s",
-			    diag, strerror(errno));
-		else if (rv != sz) /* XXX "%zd" but not worth changing msgid */
-			gflog_error(GFARM_MSG_1002189, "%s: partial write: "
-			    "%d < %d", diag, (int)rv, (int)sz);
-		close(fds[1]);
-		exit(rv == sz &&
-		    res.recv.e.src_errcode == GFARM_ERR_NO_ERROR &&
-		    res.recv.e.dst_errcode == GFARM_ERR_NO_ERROR ? 0 : 1);
-	} else { /* parent */
-		if (pid == -1) {
+		if (pipe(c2p) == -1) {
 			dst_err = gfarm_errno_to_error(errno);
-			gflog_error(GFARM_MSG_1002190,
-			    "%s: cannot create child process: %s",
-			    diag, strerror(errno));
-			close(fds[0]);
-			gfs_client_connection_free(src_gfsd);
-			close(local_fd);
-		} else {
-			rep->src_gfsd = src_gfsd;
-			rep->file_fd = local_fd;
-			rep->pipe_fd = fds[0];
-			rep->pid = pid;
-			rep->ongoing_next = &ongoing_replications;
-			rep->ongoing_prev = ongoing_replications.ongoing_prev;
-			ongoing_replications.ongoing_prev->ongoing_next = rep;
-			ongoing_replications.ongoing_prev = rep;
+			gflog_error(GFARM_MSG_1002185,
+				"%s: cannot create pipe: %s",
+				diag, strerror(errno));
+#ifndef HAVE_POLL /* i.e. use select(2) */
+		} else if (c2p[0] >= FD_SETSIZE) { /* for select(2) */
+			dst_err = GFARM_ERR_TOO_MANY_OPEN_FILES;
+			gflog_error(GFARM_MSG_1002186,
+				"%s: cannot select %d: %s",
+				diag, c2p[0], gfarm_error_string(dst_err));
+			close(c2p[0]);
+			close(c2p[1]);
+			free(user);
+#endif
+		} else if (pipe(p2c) == -1) {
+			dst_err = gfarm_errno_to_error(errno);
+			gflog_error(GFARM_MSG_1002185,
+				"%s: cannot create pipe: %s",
+				diag, strerror(errno));
+			close(c2p[0]);
+			close(c2p[1]);
+			free(user);
+		} else if ((dst_err = gfm_host_address_get(gfm_server,
+			gfp_conn_hash_hostname(q),
+			gfp_conn_hash_port(q),
+			&peer_addr, NULL)) != GFARM_ERR_NO_ERROR) {
+			gflog_error(GFARM_MSG_1005850,
+				"%s: cannot get host address: %s",
+				diag, gfp_conn_hash_hostname(q));
+			close(c2p[0]);
+			close(c2p[1]);
+			free(user);
+		} else if ((pid = do_fork(type_replication)) == 0) { /* child */
+
+			close(p2c[1]);
+			close(c2p[0]);
+
+			(void)gfarm_proctitle_set(
+				"replication %s", gfp_conn_hash_hostname(q));
+
+			gflog_debug(GFARM_MSG_1005851,
+				"child process for replication"
+				" started: %s:%d:%s",
+				gfp_conn_hash_hostname(q),
+				gfp_conn_hash_port(q),
+				user);
+
+			replicator_main(p2c[0], c2p[1],
+				gfp_conn_hash_hostname(q),
+				gfp_conn_hash_port(q),
+				user, &peer_addr, diag);
+
+			free(user);
+
+			exit(0);
+		} else { /* parent */
+			free(user);
+
+			if (pid == -1) {
+				dst_err = gfarm_errno_to_error(errno);
+				gflog_error(GFARM_MSG_1002190,
+					"%s: cannot create child process: %s",
+					diag, strerror(errno));
+				close(c2p[0]);
+				close(p2c[1]);
+			} else {
+
+				gflog_debug(GFARM_MSG_1005852,
+					"child process for replication created:"
+					"%s:%d: pid=%d",
+					gfp_conn_hash_hostname(q),
+					gfp_conn_hash_port(q),
+					(int)pid);
+
+				qd->replicator =
+					malloc(sizeof(*qd->replicator));
+				if (qd->replicator == NULL) {
+					dst_err = GFARM_ERR_NO_MEMORY;
+					gflog_error(GFARM_MSG_1005853,
+						"%s: cannot allocate memory "
+						"for replicator for %s:%d: %s",
+						diag, gfp_conn_hash_hostname(q),
+						gfp_conn_hash_port(q),
+						gfarm_error_string(dst_err));
+					close(p2c[1]);
+					close(c2p[0]);
+				} else {
+					qd->replicator->write_fd = p2c[1];
+					qd->replicator->read_fd  = c2p[0];
+					qd->replicator->busy = 0;
+					qd->replicator->alive = 1;
+					qd->replicator->pid = pid;
+					++replicator_count;
+				}
+			}
+			close(c2p[1]);
+			close(p2c[0]);
 		}
-		close(fds[1]);
 	}
 
-	*conn_errp = conn_err;
-	*dst_errp = dst_err;
+	gflog_debug(GFARM_MSG_1005854,
+		"child process for replication: %s:%d: %s",
+		gfp_conn_hash_hostname(q), gfp_conn_hash_port(q),
+		qd->replicator != NULL && qd->replicator->alive ?
+		    "alive" : "not alive");
 
+
+	if (dst_err == GFARM_ERR_NO_ERROR &&
+		qd->replicator != NULL &&
+		!qd->replicator->busy) {
+		ssize_t w;
+		gfarm_int64_t current = seq_num;
+
+		if (seq_num == GFARM_INT64_MAX) {
+			seq_num = 0;
+		} else {
+			++seq_num;
+		}
+		rep->seq_num = current;
+
+		rep->ongoing_next = &ongoing_replications;
+		rep->ongoing_prev = ongoing_replications.ongoing_prev;
+		ongoing_replications.ongoing_prev->ongoing_next = rep;
+		ongoing_replications.ongoing_prev = rep;
+
+		gflog_debug(GFARM_MSG_1005855,
+			"send replication request to child process for %s:%d: "
+			"ino=%lld, gen=%lld, seq_num=%lld",
+			gfp_conn_hash_hostname(q), gfp_conn_hash_port(q),
+			(long long)rep->ino, (long long)rep->gen,
+			(long long)rep->seq_num);
+
+		qd->replicator->busy = 1;
+		w = write(qd->replicator->write_fd, rep, sizeof(*rep));
+		if (w < 0) {
+			gflog_error(GFARM_MSG_1005856,
+				"write to worker failed: %s", strerror(errno));
+
+			rep->ongoing_prev->ongoing_next = rep->ongoing_next;
+			rep->ongoing_next->ongoing_prev = rep->ongoing_prev;
+			rep->ongoing_next = NULL;
+			rep->ongoing_prev = NULL;
+			qd->replicator->busy = 0;
+
+			replicator_destroy(qd);
+			dst_err = gfarm_errno_to_error(errno);
+			remove_head = 1;
+
+		} else if (w != sizeof(*rep)) {
+			gflog_error(GFARM_MSG_1005857,
+				"partial write to worker: %zd < %zu",
+				w, sizeof(*rep));
+
+			rep->ongoing_prev->ongoing_next = rep->ongoing_next;
+			rep->ongoing_next->ongoing_prev = rep->ongoing_prev;
+			rep->ongoing_next = NULL;
+			rep->ongoing_prev = NULL;
+			qd->replicator->busy = 0;
+
+			replicator_destroy(qd);
+			dst_err = gfarm_errno_to_error(errno);
+			remove_head = 1;
+		}
+	}
+
+	/*
+	 *  connection errors no longer occur here
+	 *  use GFARM_ERR_NO_ERROR instead of conn_err
+	 */
 	if (rep->handling_cksum_protocol) {
-		return (gfs_async_server_put_reply(conn, rep->xid, diag,
-		    dst_err, "li", (gfarm_int64_t)pid, conn_err));
+		e = gfs_async_server_put_reply(conn, rep->xid, diag,
+		    dst_err, "li", (gfarm_int64_t)rep->seq_num,
+			GFARM_ERR_NO_ERROR);
 	} else {
 		/*
 		 * XXX FIXME,
 		 * src_err and dst_err should be passed separately
 		 */
-		return (gfs_async_server_put_reply(conn, rep->xid, diag,
-		    conn_err != GFARM_ERR_NO_ERROR ? conn_err : dst_err,
-		    "l", (gfarm_int64_t)pid));
+		e = gfs_async_server_put_reply(conn, rep->xid, diag,
+		    dst_err, "l", (gfarm_int64_t)rep->seq_num);
 	}
+
+	if (remove_head) {
+		qd->head = rep->q_next;
+
+		if (qd->head == NULL)
+			qd->tail = &qd->head;
+
+		free(rep);
+	}
+
+	return (e);
 }
 
 gfarm_error_t
 start_replication(struct gfp_xdr *conn, struct gfarm_hash_entry *q)
 {
-	gfarm_error_t gfmd_err, dst_err, conn_err;
-	gfarm_error_t src_net_err = GFARM_ERR_NO_ERROR;
-	int src_net_err_count = 0;
-	struct replication_queue_data *qd = gfarm_hash_entry_data(q);
-	struct replication_request *rep;
+	gfarm_error_t gfmd_err;
 	static const char diag[] = "GFS_PROTO_REPLICATION_REQUEST";
 
-	do {
-		if (src_net_err_count > 1) {
-			rep = qd->head;
-			/*
-			 * avoid retries, because this may take long time,
-			 * if the host is down or network is unreachable.
-			 */
-			gflog_warning(GFARM_MSG_1002515,
-			    "skipping replication for %lld:%lld, "
-			    "because %s:%d is down: %s",
-			    (long long)rep->ino, (long long)rep->gen,
-			    gfp_conn_hash_hostname(q), gfp_conn_hash_port(q),
-			    gfarm_error_string(src_net_err));
+	gflog_debug(GFARM_MSG_1005858,
+	    "%s: start replication for %s:%d",
+	    diag, gfp_conn_hash_hostname(q), gfp_conn_hash_port(q));
 
-			if (rep->handling_cksum_protocol) {
-				gfmd_err = gfs_async_server_put_reply(conn,
-				    rep->xid, diag, GFARM_ERR_NO_ERROR, "li",
-				    GFS_PROTO_REPLICATION_HANDLE_INVALID,
-				    src_net_err);
-			} else {
-				/*
-				 * XXX FIXME
-				 * src_err and dst_err should be passed
-				 * separately
-				 */
-				gfmd_err = gfs_async_server_put_reply(conn,
-				    rep->xid, diag, src_net_err, "");
-
-			}
-			if (gfmd_err != GFARM_ERR_NO_ERROR) {
-				/* kill_pending_replications() frees rep */
-				return (gfmd_err);
-			}
-		} else {
-			gfmd_err = try_replication(conn, q,
-			    &conn_err, &dst_err);
-			if (gfmd_err != GFARM_ERR_NO_ERROR) {
-				/* kill_pending_replications() frees rep */
-				return (gfmd_err);
-			}
-
-			if (conn_err == GFARM_ERR_NO_ERROR &&
-			    dst_err == GFARM_ERR_NO_ERROR)
-				return (GFARM_ERR_NO_ERROR);
-			if (IS_CONNECTION_ERROR(conn_err)) {
-				src_net_err = conn_err;
-				++src_net_err_count;
-			}
-		}
-
-		/*
-		 * failed to start a replication, try next entry.
-		 *
-		 * we don't have to touch rep->ongoing_{next,prev} here,
-		 * since they are updated only after a replication actually
-		 * started or finished.
-		 */
-		rep = qd->head->q_next;
-		free(qd->head->cksum_type);
-		free(qd->head);
-
-		qd->head = rep;
-	} while (rep != NULL);
-
-	qd->tail = &qd->head;
-	return (GFARM_ERR_NO_ERROR); /* no gfmd_err */
+	gfmd_err = try_replication(conn, q);
+	return (gfmd_err);
 }
 
 gfarm_error_t
@@ -5161,6 +5526,10 @@ gfs_async_server_replication_request(struct gfp_xdr *conn,
 	const char *const diag = handling_cksum_protocol ?
 	    "GFS_PROTO_REPLICATION_CKSUM_REQUEST" :
 	    "GFS_PROTO_REPLICATION_REQUEST";
+
+	gflog_debug(GFARM_MSG_1005859,
+	    "%s: request for %s, handling_cksum_protocol=%d",
+	    diag, user, handling_cksum_protocol);
 
 	if (handling_cksum_protocol) {
 		e = gfs_async_server_get_request(conn, size, diag, "silllsbi",
@@ -5200,6 +5569,8 @@ gfs_async_server_replication_request(struct gfp_xdr *conn,
 		} else {
 			free(host);
 
+			rep->command = REPLICATION;
+
 			rep->handling_cksum_protocol = handling_cksum_protocol;
 			if (!handling_cksum_protocol) {
 				rep->issue_cksum_protocol = 0;
@@ -5223,17 +5594,16 @@ gfs_async_server_replication_request(struct gfp_xdr *conn,
 			rep->gen = gen;
 
 			rep->filesize = filesize;
-			rep->cksum_type = cksum_type;
+			snprintf(rep->cksum_type, sizeof(rep->cksum_type),
+				"%s", cksum_type != NULL ? cksum_type : "");
+			free(cksum_type);
 			rep->cksum_len = cksum_len;
 			if (cksum_len > 0)
 				memcpy(rep->cksum, cksum, cksum_len);
 			rep->cksum_request_flags = cksum_request_flags;
 
 			/* not set yet, will be set in try_replication() */
-			rep->src_gfsd = NULL;
-			rep->file_fd = -1;
-			rep->pipe_fd = -1;
-			rep->pid = GFS_PROTO_REPLICATION_HANDLE_INVALID;
+			rep->seq_num = GFS_PROTO_REPLICATION_HANDLE_INVALID;
 			rep->ongoing_next = rep->ongoing_prev = rep;
 
 			rep->q = q;
@@ -5252,7 +5622,6 @@ gfs_async_server_replication_request(struct gfp_xdr *conn,
 	free(host);
 	free(cksum_type);
 
-	/* only used in an error case */
 	return (gfs_async_server_put_reply(conn, xid, diag, e, ""));
 }
 
@@ -6351,6 +6720,44 @@ gfm_async_client_replication_free(void *peer, void *arg)
 #endif
 }
 
+static void
+replicator_stop(struct replication_queue_data *qd)
+{
+	struct replication_request exit_req;
+	ssize_t w;
+	int status;
+
+	if (qd->replicator == NULL)
+		return;
+
+	gflog_debug(GFARM_MSG_1005860,
+	    "send EXIT command to child process");
+
+	memset(&exit_req, 0, sizeof(exit_req));
+	exit_req.command = EXIT;
+
+	w = write(qd->replicator->write_fd, &exit_req, sizeof(exit_req));
+
+	if (w < 0) {
+		gflog_error(GFARM_MSG_1005861,
+		    "write EXIT command failed: %s",
+		    strerror(errno));
+	} else if (w != sizeof(exit_req)) {
+		gflog_error(GFARM_MSG_1005862,
+		    "partial write EXIT command: %zd < %zu",
+		    w, sizeof(exit_req));
+	}
+
+	if (waitpid(qd->replicator->pid, &status, 0) == -1) {
+		gflog_warning(GFARM_MSG_1002303,
+		    "replication: child %d: %s",
+		    (int)qd->replicator->pid,
+		    strerror(errno));
+	} else {
+		gfarm_iostat_clear_id(qd->replicator->pid, 0);
+	}
+}
+
 gfarm_error_t
 replication_result_notify(struct gfp_xdr *bc_conn,
 	gfp_xdr_async_peer_t async, struct gfarm_hash_entry *q)
@@ -6361,12 +6768,41 @@ replication_result_notify(struct gfp_xdr *bc_conn,
 	union replication_results res;
 	size_t sz = rep->handling_cksum_protocol ?
 	    sizeof(res.recv_cksum) : sizeof(res.recv);
-	ssize_t rv = read(rep->pipe_fd, &res, sz);
-	int status;
+	ssize_t rv = read(qd->replicator->read_fd, &res, sz);
 	struct stat st;
+	char *path = NULL;
 	static const char diag[] = "GFM_PROTO_REPLICATION_RESULT";
 
+	gfsd_local_path(rep->ino, rep->gen, diag, &path);
+
+	if (stat(path, &st) == -1) {
+		gflog_error(GFARM_MSG_1005863,
+			"%s: stat failed for %lld:%lld: %s",
+			diag,
+			(long long)rep->ino,
+			(long long)rep->gen,
+			strerror(errno));
+		st.st_size = 0;
+	}
+	free(path);
+
+	gflog_debug(GFARM_MSG_1005864,
+		"%s: read child result: ino=%lld gen=%lld seq_num=%lld "
+		"src_errcode=%d dst_errcode=%d size=%lld",
+		diag,
+		(long long)rep->ino,
+		(long long)rep->gen,
+		(long long)rep->seq_num,
+		rep->handling_cksum_protocol ?
+		    res.recv_cksum.e.src_errcode : res.recv.e.src_errcode,
+		rep->handling_cksum_protocol ?
+		    res.recv_cksum.e.dst_errcode : res.recv.e.dst_errcode,
+		(long long)st.st_size);
+
 	if (rv != sz) {
+
+		qd->replicator->alive = 0;
+
 		if (rv == -1) {
 			gflog_error(GFARM_MSG_1002191,
 			    "%s: cannot read child result: %s",
@@ -6376,23 +6812,38 @@ replication_result_notify(struct gfp_xdr *bc_conn,
 			    "%s: too short child result: %d bytes", diag,
 				    (int)rv);
 		}
+
+		replicator_destroy(qd);
+
 		res.recv.e.src_errcode = 0;
 		res.recv.e.dst_errcode = GFARM_ERR_UNKNOWN;
 		res.recv_cksum.cksum_len = 0;
 		res.recv_cksum.cksum_result_flags = 0;
-	} else if (fstat(rep->file_fd, &st) == -1) {
-		gflog_error(GFARM_MSG_1002193,
-		    "%s: cannot stat local fd: %s", diag, strerror(errno));
-		if (res.recv.e.dst_errcode == GFARM_ERR_NO_ERROR)
-			res.recv.e.dst_errcode = GFARM_ERR_UNKNOWN;
+	} else if (res.recv.e.src_errcode != GFARM_ERR_NO_ERROR ||
+		res.recv.e.dst_errcode != GFARM_ERR_NO_ERROR) {
+
+		replicator_stop(qd);
+
+		gflog_notice(GFARM_MSG_1005865,
+			"%s: replication failed: ino=%lld gen=%lld "
+			"src_err=%d dst_err=%d, destroy worker",
+			diag,
+			(long long)rep->ino,
+			(long long)rep->gen,
+			res.recv.e.src_errcode,
+			res.recv.e.dst_errcode);
+
+		replicator_destroy(qd);
 	}
+
+
 	if (rep->handling_cksum_protocol) {
 		e = gfm_async_client_send_request(bc_conn, async, diag,
 		    gfm_async_client_replication_result,
 		    gfm_async_client_replication_free,
 		    /* rep */ NULL,
 		    GFM_PROTO_REPLICATION_CKSUM_RESULT, "llliilsbi",
-		    rep->ino, rep->gen, (gfarm_int64_t)rep->pid,
+		    rep->ino, rep->gen, (gfarm_int64_t)rep->seq_num,
 		    res.recv_cksum.e.src_errcode, res.recv_cksum.e.dst_errcode,
 		    (gfarm_int64_t)st.st_size, rep->cksum_type,
 		    res.recv_cksum.cksum_len, res.recv_cksum.cksum,
@@ -6403,43 +6854,49 @@ replication_result_notify(struct gfp_xdr *bc_conn,
 		    gfm_async_client_replication_free,
 		    /* rep */ NULL,
 		    GFM_PROTO_REPLICATION_RESULT, "llliil",
-		    rep->ino, rep->gen, (gfarm_int64_t)rep->pid,
+		    rep->ino, rep->gen, (gfarm_int64_t)rep->seq_num,
 		    res.recv.e.src_errcode, res.recv.e.dst_errcode,
 		    (gfarm_int64_t)st.st_size);
 	}
-	close(rep->pipe_fd);
-	close(rep->file_fd);
-	if ((rv = waitpid(rep->pid, &status, 0)) == -1)
-		gflog_warning(GFARM_MSG_1002303,
-		    "replication(%lld, %lld): child %d: %s",
-		    (long long)rep->ino, (long long)rep->gen, (int)rep->pid,
-		    strerror(errno));
-	else
-		gfarm_iostat_clear_id(rep->pid, 0);
 
-	if (gfs_client_is_connection_error(res.recv.e.src_errcode))
-		gfs_client_purge_from_cache(rep->src_gfsd);
-	if (!gfs_client_is_connection_sharable(rep->src_gfsd)) {
-		/*
-		 * throw away this conneciton everytime,
-		 * because the encryption state of the connection cannot be
-		 * shared between the client and the paret process
-		 */
-		(void)shutdown(gfs_client_connection_fd(rep->src_gfsd),
-		    SHUT_RDWR);
-	}
-	gfs_client_connection_free(rep->src_gfsd);
+
+	if (qd->replicator != NULL)
+		qd->replicator->busy = 0;
 
 	rep->ongoing_prev->ongoing_next = rep->ongoing_next;
 	rep->ongoing_next->ongoing_prev = rep->ongoing_prev;
 
 	rep = rep->q_next;
-	free(qd->head->cksum_type);
 	free(qd->head);
 
 	qd->head = rep;
 	if (rep == NULL) {
 		qd->tail = &qd->head;
+
+		gflog_debug(GFARM_MSG_1005866,
+			"replicator=%d, gfarm_spool_server_replicator_max=%d",
+			replicator_count, gfarm_spool_server_replicator_max);
+
+		if ((replicator_count == UINT32_MAX ||
+			(gfarm_spool_server_replicator_max !=
+				GFARM_SPOOL_SERVER_REPLICATOR_MAX_UNLIMITED &&
+			replicator_count >=
+				gfarm_spool_server_replicator_max)) &&
+			qd->replicator != NULL &&
+			qd->replicator->alive) {
+
+			replicator_stop(qd);
+
+			close(qd->replicator->write_fd);
+			close(qd->replicator->read_fd);
+
+			qd->replicator->alive = 0;
+			free(qd->replicator);
+			qd->replicator = NULL;
+
+			if (replicator_count > 0)
+				--replicator_count;
+		}
 	} else {
 		e2 = start_replication(bc_conn, q);
 	}
@@ -6462,6 +6919,9 @@ watch_fds(struct gfp_xdr *conn, gfp_xdr_async_peer_t async)
 	static int nfds = 0;
 	static struct pollfd *fds = NULL;
 	static struct replication_request **fd_rep_map = NULL;
+
+	gflog_debug(GFARM_MSG_1005867,
+		"watch_fds: poll");
 
 	for (;;) {
 		gfmd_fd = gfp_xdr_fd(conn);
@@ -6495,7 +6955,21 @@ watch_fds(struct gfp_xdr *conn, gfp_xdr_async_peer_t async)
 		n = REP_FD_START;
 		for (rep = ongoing_replications.ongoing_next;
 		    rep != &ongoing_replications; rep = rep->ongoing_next) {
-			fds[n].fd = rep->pipe_fd;
+
+			struct replication_queue_data *qd =
+			    gfarm_hash_entry_data(rep->q);
+
+			gflog_debug(GFARM_MSG_1005868,
+				"watch: ino=%lld seq=%lld busy=%d fd=%d",
+				(long long)rep->ino,
+				(long long)rep->seq_num,
+				qd->replicator ? qd->replicator->busy : -1,
+				qd->replicator ? qd->replicator->read_fd : -1);
+
+			if (qd->replicator == NULL || !qd->replicator->busy)
+				continue;
+
+			fds[n].fd = qd->replicator->read_fd;
 			fds[n].events = POLLIN;
 			fd_rep_map[n] = rep;
 			++n;
@@ -6543,6 +7017,9 @@ watch_fds(struct gfp_xdr *conn, gfp_xdr_async_peer_t async)
 	struct timeval timeout;
 	struct replication_request *next;
 
+	gflog_debug(GFARM_MSG_1005869,
+		"watch_fds: select");
+
 	for (;;) {
 		FD_ZERO(&fds);
 		max_fd = gfp_xdr_fd(conn);
@@ -6550,9 +7027,17 @@ watch_fds(struct gfp_xdr *conn, gfp_xdr_async_peer_t async)
 		FD_SET(failover_notify_recv_fd, &fds);
 		for (rep = ongoing_replications.ongoing_next;
 		    rep != &ongoing_replications; rep = rep->ongoing_next) {
-			FD_SET(rep->pipe_fd, &fds);
-			if (max_fd < rep->pipe_fd)
-				max_fd = rep->pipe_fd;
+			struct replication_queue_data *qd =
+				gfarm_hash_entry_data(rep->q);
+
+			if (qd->replicator != NULL &&
+				qd->replicator->busy) {
+
+				FD_SET(qd->replicator->read_fd, &fds);
+
+				if (max_fd < qd->replicator->read_fd)
+					max_fd = qd->replicator->read_fd;
+			}
 		}
 
 		timeout.tv_sec = gfarm_metadb_heartbeat_interval * 2;
@@ -6572,7 +7057,13 @@ watch_fds(struct gfp_xdr *conn, gfp_xdr_async_peer_t async)
 
 		for (rep = ongoing_replications.ongoing_next;
 		    rep != &ongoing_replications; rep = next) {
-			if (FD_ISSET(rep->pipe_fd, &fds)) {
+
+			struct replication_queue_data *qd =
+				gfarm_hash_entry_data(rep->q);
+
+			if (qd->replicator != NULL &&
+				qd->replicator->busy &&
+				FD_ISSET(qd->replicator->read_fd, &fds)) {
 				/*
 				 * replication_result_notify() may add an entry
 				 * at the tail of the ongoing_replications.
@@ -6584,10 +7075,11 @@ watch_fds(struct gfp_xdr *conn, gfp_xdr_async_peer_t async)
 				/*
 				 * the following is necessary to make it
 				 * possible to access a new entry in this loop.
-				 * note that the new entry may use same pipe_fd
-				 * with this rep->pipe_fd.
+				 * note that the new entry may use same
+				 * qd->replicator->read_fd
+				 * with this qd->replicator->read_fd.
 				 */
-				FD_CLR(rep->pipe_fd, &fds);
+				FD_CLR(qd->replicator->read_fd, &fds);
 
 				e = replication_result_notify(conn, async,
 				    rep->q);
@@ -6769,6 +7261,7 @@ back_channel_server(void)
 				}
 				break;
 			}
+
 			switch (request) {
 			case GFS_PROTO_FHSTAT:
 				e = gfs_async_server_fhstat(
@@ -7073,6 +7566,32 @@ usage(void)
 	exit(1);
 }
 
+#if defined(__SANITIZE_ADDRESS__)
+#define GFSD_LEAK_CHECK_AT_EXIT
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
+#define GFSD_LEAK_CHECK_AT_EXIT
+#endif
+#endif
+
+#ifdef GFSD_LEAK_CHECK_AT_EXIT
+/*
+ * LeakSanitizer checks leaks at exit by ptrace(2)ing this process,
+ * but ptrace(2) is not permitted while the effective uid differs from
+ * the real uid, since gfsd runs with seteuid(gfsd_uid).
+ * this restores the effective uid before the check.
+ * this is called before the check, because atexit handlers are called
+ * in the reverse order of their registration.
+ */
+static void
+restore_euid_for_leak_check(void)
+{
+	if (seteuid(getuid()) == -1)
+		gflog_debug_errno(GFARM_MSG_1005875,
+		    "seteuid(%d) for leak check", (int)getuid());
+}
+#endif
+
 int
 main(int argc, char **argv)
 {
@@ -7091,10 +7610,16 @@ main(int argc, char **argv)
 	int syslog_level = -1;
 	char *syslog_file = NULL;
 	struct in_addr *self_addresses, listen_address;
-	int table_size, self_addresses_count, ch, i, nfound, max_fd, p;
+	int table_size, self_addresses_count, ch, i, nfound, p;
 	int save_errno;
 	struct sigaction sa;
+#ifdef HAVE_POLL
+	struct pollfd *fds;
+	int nfds, local_fds_base, udp_fds_base;
+#else /* !HAVE_POLL */
+	int max_fd;
 	fd_set requests;
+#endif /* !HAVE_POLL */
 	struct stat sb;
 	int spool_check_level = 0;
 	int is_root = geteuid() == 0;
@@ -7234,6 +7759,11 @@ main(int argc, char **argv)
 	if (seteuid(gfsd_uid) == -1 && is_root)
 		gflog_error_errno(GFARM_MSG_1002393,
 		    "seteuid(%d)", (int)gfsd_uid);
+#ifdef GFSD_LEAK_CHECK_AT_EXIT
+	if (atexit(restore_euid_for_leak_check) != 0)
+		gflog_error(GFARM_MSG_1005876,
+		    "atexit(restore_euid_for_leak_check) failed");
+#endif
 
 	e = gfarm_set_local_user_for_this_local_account();
 	if (e != GFARM_ERR_NO_ERROR) {
@@ -7435,6 +7965,28 @@ main(int argc, char **argv)
 	    self_addresses_count, self_addresses, self_info.port);
 	accepting.udp_socks_count = self_addresses_count;
 
+#ifdef HAVE_POLL
+	/*
+	 * poll(2) is used instead of select(2), because ThreadSanitizer
+	 * does not intercept select(2), and does not deliver signals
+	 * such as SIGTERM while this process is blocked in select(2).
+	 */
+	local_fds_base = 1;
+	udp_fds_base = local_fds_base + accepting.local_socks_count;
+	nfds = udp_fds_base + accepting.udp_socks_count;
+	GFARM_MALLOC_ARRAY(fds, nfds);
+	if (fds == NULL)
+		accepting_fatal(GFARM_MSG_1005877,
+		    "cannot allocate pollfds for accepting sockets (%d)",
+		    nfds);
+	fds[0].fd = accepting.tcp_sock;
+	for (i = 0; i < accepting.local_socks_count; i++)
+		fds[local_fds_base + i].fd = accepting.local_socks[i].sock;
+	for (i = 0; i < accepting.udp_socks_count; i++)
+		fds[udp_fds_base + i].fd = accepting.udp_socks[i];
+	for (i = 0; i < nfds; i++)
+		fds[i].events = POLLIN;
+#else /* !HAVE_POLL */
 	max_fd = accepting.tcp_sock;
 	for (i = 0; i < accepting.local_socks_count; i++) {
 		if (max_fd < accepting.local_socks[i].sock)
@@ -7447,6 +7999,7 @@ main(int argc, char **argv)
 	if (max_fd >= FD_SETSIZE)
 		accepting_fatal(GFARM_MSG_1000597,
 		    "too big socket file descriptor: %d", max_fd);
+#endif /* !HAVE_POLL */
 
 	if (seteuid(gfsd_uid) == -1) {
 		save_errno = errno;
@@ -7512,6 +8065,9 @@ main(int argc, char **argv)
 		    "accepting TCP socket O_NONBLOCK");
 
 	for (;;) {
+#ifdef HAVE_POLL
+		nfound = poll(fds, nfds, -1);
+#else /* !HAVE_POLL */
 		FD_ZERO(&requests);
 		FD_SET(accepting.tcp_sock, &requests);
 		for (i = 0; i < accepting.local_socks_count; i++)
@@ -7519,6 +8075,7 @@ main(int argc, char **argv)
 		for (i = 0; i < accepting.udp_socks_count; i++)
 			FD_SET(accepting.udp_socks[i], &requests);
 		nfound = select(max_fd + 1, &requests, NULL, NULL, NULL);
+#endif /* !HAVE_POLL */
 		if (nfound <= 0) {
 			save_errno = errno;
 			if (got_sigchld)
@@ -7527,16 +8084,29 @@ main(int argc, char **argv)
 			    save_errno == EAGAIN)
 				continue;
 			errno = save_errno;
+#ifdef HAVE_POLL
+			fatal_errno(GFARM_MSG_1005878, "poll");
+#else /* !HAVE_POLL */
 			fatal_errno(GFARM_MSG_1000600, "select");
+#endif /* !HAVE_POLL */
 		}
 
-		if (FD_ISSET(accepting.tcp_sock, &requests)) {
+#ifdef HAVE_POLL
+		if (fds[0].revents != 0)
+#else /* !HAVE_POLL */
+		if (FD_ISSET(accepting.tcp_sock, &requests))
+#endif /* !HAVE_POLL */
+		{
 			start_server(accepting.tcp_sock,
 			    (struct sockaddr*)&client_addr,sizeof(client_addr),
 			    (struct sockaddr*)&client_addr, NULL, &accepting);
 		}
 		for (i = 0; i < accepting.local_socks_count; i++) {
+#ifdef HAVE_POLL
+			if (fds[local_fds_base + i].revents != 0)
+#else /* !HAVE_POLL */
 			if (FD_ISSET(accepting.local_socks[i].sock, &requests))
+#endif /* !HAVE_POLL */
 				start_server(accepting.local_socks[i].sock,
 				    (struct sockaddr *)&client_local_addr,
 				    sizeof(client_local_addr),
@@ -7545,7 +8115,11 @@ main(int argc, char **argv)
 				    &accepting);
 		}
 		for (i = 0; i < accepting.udp_socks_count; i++) {
+#ifdef HAVE_POLL
+			if (fds[udp_fds_base + i].revents != 0)
+#else /* !HAVE_POLL */
 			if (FD_ISSET(accepting.udp_socks[i], &requests))
+#endif /* !HAVE_POLL */
 				datagram_server(accepting.udp_socks[i]);
 		}
 	}

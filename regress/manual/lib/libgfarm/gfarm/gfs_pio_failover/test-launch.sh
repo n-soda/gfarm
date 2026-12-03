@@ -25,14 +25,18 @@ utimes|lutimes|remove|unlink|link|symlink|\
 sched-read|sched-open-write|sched-create-write|\
 close|close-open|close-open2|fhopen-file|\
 read|read-stat|open-read-loop|getc|seek|seek-dirty|\
-write|write-stat|putc|truncate|flush|sync|datasync|read-close-read|\
+write|write-stat|write-flush|write-flush-stat|\
+putc|truncate|flush|sync|datasync|read-close-read|\
 getxattr|lgetxattr|getattrplus|lgetattrplus|setxattr|lsetxattr|\
 removexattr|lremovexattr|fgetxattr|fsetxattr|fremovexattr|\
 listxattr|llistxattr|getxmlattr|lgetxmlattr|setxmlattr|lsetxmlattr|\
 listxmlattr|llistxmlattr|removexmlattr|lremovexmlattr|\
 findxmlattr|getxmlent|closexmlattr|\
 shhosts-domainfile|rep-info|rep-list)
+	echo $PROG $autoopt $type $GF_TMPF
 	$PROG $autoopt $type $GF_TMPF
+	#echo HIT ANY KEY
+	#read key
 	;;
 
 recvfile|recvfile-stat|recvfile-close-recvfile)
@@ -49,7 +53,8 @@ sendfile|sendfile-stat)
 	$PROG $autoopt $type $GF_TMPF $TMPF
 	;;
 
-write-long-loop)
+write-long-loop|\
+write-verify-long-loop)
 	$PROG $autoopt $type $GF_TMPF 120 10 1
 	;;
 

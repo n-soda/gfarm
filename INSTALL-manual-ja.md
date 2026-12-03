@@ -8,7 +8,7 @@
 
 ## 動作要件
 
-Unix/Linux系の各種OSが利用可能ですが、本書ではRocky Linux 9、Ubuntu 24.04を前提に説明します。他のバージョンやOSの場合は適宜読替えてください。
+Unix/Linux系の各種OSが利用可能ですが、本書ではRocky Linux 9、Ubuntu 24.04を前提に説明します。他のバージョンやOSの場合は適宜読み替えてください。
 
 ## 導入・設定
 
@@ -22,7 +22,7 @@ Unix/Linux系の各種OSが利用可能ですが、本書ではRocky Linux 9、U
 
 #### 必要なパッケージのインストール
 
-OSやパッケージを最新の状態にし、Gfarmクライアントの導入に必要なパッケージをインストールします。
+OSやパッケージを最新の状態にし、Gfarmの導入に必要なパッケージをインストールします。
 
 以下はRocky Linux 9の場合です。
 
@@ -35,7 +35,7 @@ OSやパッケージを最新の状態にし、Gfarmクライアントの導入�
 # dnf -y install golang python3
 # dnf -y install python3-docopt python3-schema
 # dnf config-manager --set-enabled crb
-# dnf -y install fuse fuse-devel libacl-devel
+# dnf -y install fuse3 fuse3-devel libacl-devel
 # dnf -y install jq wget git
 # dnf -y install libpq-devel postgresql postgresql-server ruby
 ```
@@ -50,7 +50,7 @@ OSやパッケージを最新の状態にし、Gfarmクライアントの導入�
 # apt-get -y install libsasl2-dev sasl2-bin libscitokens-dev
 # apt-get -y install golang python3
 # apt-get -y install python3-docopt python3-schema
-# apt-get -y install fuse libfuse-dev libacl1-dev
+# apt-get -y install fuse3 libfuse3-dev libacl1-dev
 # apt-get -y install jq wget curl git
 # apt-get -y install python3-venv bzip2 xz-utils
 # apt-get -y install libpq-dev postgresql postgresql-client ruby
@@ -92,18 +92,29 @@ nscdをOS起動時に実行されるようにして、起動します。
 以下からcyrus-sasl-xoauth2-idpのソースコードをダウンロードします。  
 <https://github.com/oss-tsukuba/cyrus-sasl-xoauth2-idp/releases>
 
-本書ではバージョン1.0.2で記載していますが、より新しいバージョンがリリースされていた場合、最新のバージョンを利用します。
+本書ではバージョン1.1.0で記載していますが、より新しいバージョンがリリースされていた場合、最新のバージョンを利用します。
 
 任意のユーザ（rootである必要はない）でコンパイルした後、root権限でインストールします。
 
 ```console
-$ wget --content-disposition https://github.com/oss-tsukuba/cyrus-sasl-xoauth2-idp/archive/1.0.2.tar.gz
-$ tar pxf cyrus-sasl-xoauth2-idp-1.0.2.tar.gz
-$ cd cyrus-sasl-xoauth2-idp-1.0.2
+$ OSSURL=https://github.com/oss-tsukuba
+$ PKG=cyrus-sasl-xoauth2-idp
+$ VER=1.1.0
+$ wget --content-disposition $OSSURL/$PKG/archive/$VER.tar.gz
+$ tar pxf $PKG-$VER.tar.gz
+$ cd $PKG-$VER
 $ ./autogen.sh
 $ ./configure --libdir=$(pkg-config --variable=libdir libsasl2)
 $ make
 $ sudo make install
+```
+
+RPMパッケージでインストールする場合は以下のようになります。
+
+```console
+$ wget $OSSURL/$PKG/releases/download/$VER/$PKG-$VER-1.src.rpm
+$ rpmbuild --rebuild $PKG-$VER-1.src.rpm
+$ sudo rpm -Uvh rpmbuild/RPMS/*/$PKG-*
 ```
 
 メタデータサーバ、ファイルシステムノードの場合は設定ファイル`gfarm.conf`を設置します。
@@ -137,17 +148,35 @@ xoauth2_user_claim: xxxx
 以下からgfarmのソースコードをダウンロードします。  
 <https://github.com/oss-tsukuba/gfarm/releases>
 
-本書ではバージョン2.8.7で記載していますが、より新しいバージョンがリリースされていた場合、最新のバージョンを利用します。
+本書ではバージョン2.8.12で記載していますが、より新しいバージョンがリリースされていた場合、最新のバージョンを利用します。
 
 任意のユーザ（rootである必要はない）でコンパイルした後、root権限でインストールします。
 
 ```console
-$ wget --content-disposition https://github.com/oss-tsukuba/gfarm/archive/2.8.7.tar.gz
-$ tar pxf gfarm-2.8.7.tar.gz
-$ cd gfarm-2.8.7
+$ OSSURL=https://github.com/oss-tsukuba
+$ PKG=gfarm
+$ VER=2.8.12
+$ wget --content-disposition $OSSURL/$PKG/archive/$VER.tar.gz
+$ tar pxf $PKG-$VER.tar.gz
+$ cd $PKG-$VER
 $ ./configure --sysconfdir=/etc --enable-xmlattr --enable-tls13 --enable-cyrus-sasl
 $ make
 $ sudo make install
+```
+
+Rocky Linuxではsudoの`secure_path`に`/usr/local/bin`が含まれていないため、`config-gfarm`などのGfarmのコマンドをsudoで実行できません。以下のように追加します。
+
+```console
+# echo 'Defaults secure_path = /sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin' > /etc/sudoers.d/secure_path
+# chmod 440 /etc/sudoers.d/secure_path
+```
+
+RPMパッケージの場合は以下のようになります。
+
+```console
+$ wget $OSSURL/$PKG/releases/download/$VER/$PKG-$VER-1.src.rpm
+$ GFARM_CONFIGURE_OPTION="--enable-xmlattr --enable-tls13 --enable-cyrus-sasl" rpmbuild --rebuild $PKG-$VER-1.src.rpm
+$ sudo rpm -Uvh rpmbuild/RPMS/*/$PKG-*
 ```
 
 #### gfarm2fsのインストール
@@ -155,17 +184,28 @@ $ sudo make install
 gfarm2fsはクライアントで必要となります。以下からgfarm2fsのソースコードをダウンロードします。  
 <https://github.com/oss-tsukuba/gfarm2fs/releases>
 
-本書ではバージョン1.2.22で記載していますが、より新しいバージョンがリリースされていた場合、最新のバージョンを利用します。
+本書ではバージョン3.0.0で記載していますが、より新しいバージョンがリリースされていた場合、最新のバージョンを利用します。
 
 任意のユーザ（rootである必要はない）でコンパイルした後、root権限でインストールします。
 
 ```console
-$ wget --content-disposition https://github.com/oss-tsukuba/gfarm2fs/archive/1.2.22.tar.gz
-$ tar pxf gfarm2fs-1.2.22.tar.gz
-$ cd gfarm2fs-1.2.22
+$ OSSURL=https://github.com/oss-tsukuba
+$ PKG=gfarm2fs
+$ VER=3.0.0
+$ wget --content-disposition $OSSURL/$PKG/archive/$VER.tar.gz
+$ tar pxf $PKG-$VER.tar.gz
+$ cd $PKG-$VER
 $ ./configure --with-gfarm=/usr/local
 $ make
 $ sudo make install
+```
+
+RPMパッケージの場合は以下のようになります。
+
+```console
+$ wget $OSSURL/$PKG/releases/download/$VER/$PKG-$VER-1.src.rpm
+$ rpmbuild --rebuild $PKG-$VER-1.src.rpm
+$ sudo rpm -Uvh rpmbuild/RPMS/*/$PKG-*
 ```
 
 #### jwt-agentのインストール
@@ -173,21 +213,32 @@ $ sudo make install
 jwt-agentはクライアントで必要となります。以下からjwt-agentのソースコードをダウンロードします。  
 <https://github.com/oss-tsukuba/jwt-agent/releases>
 
-本書ではバージョン1.1.0で記載していますが、より新しいバージョンがリリースされていた場合、最新のバージョンを利用します。
+本書ではバージョン1.1.2で記載していますが、より新しいバージョンがリリースされていた場合、最新のバージョンを利用します。
 
 任意のユーザ（rootである必要はない）でコンパイルした後、root権限でインストールします。
 
 ```console
-$ wget --content-disposition https://github.com/oss-tsukuba/jwt-agent/archive/1.1.0.tar.gz
-$ tar pxf jwt-agent-1.1.0.tar.gz
-$ cd jwt-agent-1.1.0
+$ OSSURL=https://github.com/oss-tsukuba
+$ PKG=jwt-agent
+$ VER=1.1.2
+$ wget --content-disposition $OSSURL/$PKG/archive/$VER.tar.gz
+$ tar pxf $PKG-$VER.tar.gz
+$ cd $PKG-$VER
 $ make
 $ sudo make PREFIX=/usr/local install
 ```
 
+RPMパッケージの場合は以下のようになります。
+
+```console
+$ wget $OSSURL/$PKG/releases/download/$VER/$PKG-$VER-1.src.rpm
+$ rpmbuild --rebuild $PKG-$VER-1.src.rpm
+$ sudo rpm -Uvh rpmbuild/RPMS/*/$PKG-*
+```
+
 #### コアダンプファイルを出力する設定
 
-問題が発生した場合の調査のためGfarm関連のファイルのコアダンプファイルおよびその時の実行ファイルを問題解決に十分な期間にわたってするまで保存するように設定します。
+問題が発生した場合の調査のため、Gfarm関連のプログラムのコアダンプファイルおよびその時の実行ファイルを、問題解決に十分な期間保存するように設定します。
 
 以下は、systemd-coredumpやabrtdのようなサービスを停止してコアダンプファイルを`/var/tmp`に保持する設定例です。
 
@@ -206,7 +257,7 @@ $ sudo make PREFIX=/usr/local install
 # systemctl disable apport
 ```
 
-##### カーネルパラメータの確認
+##### カーネルパラメータの設定
 
 設定ファイル`/etc/sysctl.d/gfarm.conf`を以下の内容で作成します。
 
@@ -231,9 +282,9 @@ kernel.core_pattern = /var/tmp/core.%e.%p
 
 この設定はOS再起動後に有効になります。
 
-##### コアファイルの最大サイズのデーモン・プロセス用の設定
+##### コアファイルの最大サイズのデーモンプロセス用の設定
 
-Gfarm関係のプログラムを内部的に呼出すか、あるいはGfarmライブラリを利用するデーモンプロセスを利用している場合は、デーモン・プロセス用の設定も必要です。`/etc/systemd/system.conf`の`DefaultLimitCORE`の設定を以下のように変更ないし追加します。
+Gfarm関連のプログラムを内部的に呼び出すか、あるいはGfarmライブラリを利用するデーモンプロセスを利用している場合は、デーモンプロセス用の設定も必要です。`/etc/systemd/system.conf`の`DefaultLimitCORE`の設定を以下のように変更ないし追加します。
 
 ```text
 DefaultLimitCORE=infinity
@@ -241,7 +292,7 @@ DefaultLimitCORE=infinity
 
 この設定はOS再起動後に有効になります。
 
-OSを再起動せず設定を適用したい場合は、以下を実行した後に`systemctl restart`でデーモン・プロセスを再起動します。
+OSを再起動せず設定を適用したい場合は、以下を実行した後に`systemctl restart`でデーモンプロセスを再起動します。
 
 ```console
 # systemctl daemon-reload
@@ -249,7 +300,7 @@ OSを再起動せず設定を適用したい場合は、以下を実行した後
 
 ### 動作確認
 
-Gfarmがすでに構築されている環境に対し、クライアントとして動作確認を行う手順です。構築がまだの場合は構築マニュアルをご覧ください。
+Gfarmがすでに構築されている環境に対し、クライアントとして動作確認を行う手順です。構築がまだの場合は[構築マニュアル](SETUP-manual-ja.md)をご覧ください。
 
 まず、Gfarmの設定ファイルを`/etc/gfarm2.conf`に設置します。
 
@@ -289,8 +340,7 @@ $ gfhost -lvuU
 $ gfhost -lvu
 ```
 
-第2欄の文字は認証結果を示しており、`x`は認証失敗、`-`は疎通失敗を示しています。トークンによる認証が成功している場合は`A`または`a`となります。詳細は`gfhost`のmanページを参照してください。  
-<http://oss-tsukuba.org/gfarm/share/doc/gfarm/html/ja/ref/man1/gfhost.1.html>
+第2欄の文字は認証結果を示しており、`x`は認証失敗、`-`は疎通失敗を示しています。トークンによる認証が成功している場合は`A`または`a`となります。詳細は[`gfhost`のmanページ](https://oss-tsukuba.org/share/doc/gfarm/html/ja/ref/man1/gfhost.1.html)を参照してください。
 
 #### gfarm2fsコマンドによる確認
 
@@ -307,6 +357,6 @@ $ cat a
 a
 $ rm a
 $ cd
-$ fusermount -u /tmp/gfarm
+$ fusermount3 -u /tmp/gfarm
 $ rmdir /tmp/gfarm
 ```

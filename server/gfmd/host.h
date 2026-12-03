@@ -45,6 +45,7 @@ int host_supports_async_protocols(struct host *);
 int host_supports_cksum_protocols(struct host *);
 int host_supports_status2_protocols(struct host *);
 int host_is_disk_available(struct host *, gfarm_off_t);
+int host_is_disk_available_or_unknown(struct host *, gfarm_off_t);
 int host_is_readonly(struct host *);
 int host_is_file_removable(struct host *);
 
@@ -156,6 +157,7 @@ struct hostset *hostset_of_fsngroup_alloc(const char *, int *);
 int hostset_has_host(struct hostset *, struct host *);
 gfarm_error_t hostset_add_host(struct hostset *, struct host *);
 void hostset_intersect(struct hostset *, struct hostset *);
+/* XXX not used, do not use it.  this function will be removed. */
 gfarm_error_t hostset_schedule_n_except(struct hostset *,
 	struct hostset *, gfarm_time_t grace,
 	struct hostset *,

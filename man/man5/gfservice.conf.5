@@ -1,13 +1,13 @@
 '\" t
 .\"     Title: gfservice.conf
-.\"    Author: [FIXME: author] [see http://docbook.sf.net/el/author]
-.\" Generator: DocBook XSL Stylesheets v1.76.1 <http://docbook.sf.net/>
-.\"      Date: 6 Jun 2013
+.\"    Author: [FIXME: author] [see http://www.docbook.org/tdg5/en/html/author]
+.\" Generator: DocBook XSL Stylesheets vsnapshot <http://docbook.sf.net/>
+.\"      Date: 14 May 2026
 .\"    Manual: Gfarm
 .\"    Source: Gfarm
 .\"  Language: English
 .\"
-.TH "GFSERVICE\&.CONF" "5" "6 Jun 2013" "Gfarm" "Gfarm"
+.TH "GFSERVICE\&.CONF" "5" "14 May 2026" "Gfarm" "Gfarm"
 .\" -----------------------------------------------------------------
 .\" * Define some portability stuff
 .\" -----------------------------------------------------------------
@@ -31,7 +31,6 @@
 gfservice.conf \- configuration file of gfservice
 .SH "DESCRIPTION"
 .PP
-
 \fBgfservice\fR
 reads configuration data from the file\&. (\fBgfservice\-agent\fR
 doesn\*(Aqt read a configuration file\&.)
@@ -177,7 +176,7 @@ command\&. The default value is empty (no option)\&.
 \fBgfservice\fR
 refers this variable to perform
 \fBconfig\-gfarm\fR
-and many other sub\-commands\&. Do not delete or edit the declaration even after
+and many other sub\-commands\&. If only "sasl" is specified as the authentication type, "tls_client_certificate" will also be added as an authentication type to a gfarm2\&.conf file on all hosts\&. Do not delete or edit the declaration even after
 \fBconfig\-gfarm\fR
 has been complete\&.
 .RE
@@ -187,16 +186,15 @@ has been complete\&.
 Set this variable to "true" if gfmd on the remote host is configured in private mode\&.
 .RE
 .PP
-\fIgfmd\fR\fI\fIn\fR\fR\fI_AUTH_TYPE\fR
+\fIgfmd\fR\fI\fIn\fR\fR\fI_AUTH_TYPES\fR
 .RS 4
-Specify authentication type ("sharedsecret", "gsi" or "gsi_auth")\&. If the variable is not declared, its value is chosen from
-\fIAUTH_TYPE\fR
-value output by
+Specify authentication types ("sharedsecret", "sasl_auth", "sasl", "tls_sharedsecret", "tls_client_certificate", "kerberos_auth", "kerberos", "gsi_auth", or "gsi") as a space\-separated string (e\&.g\&., "sharedsecret gsi")\&. This is used to control whether a shared key file is copied to this gfmd host\&. If
+\fIgfmd1_CONFIG_GFARM_OPTIONS\fR
+contains either "sharedsecret" or "tls_sharedsecret", the shared key file will be copied without any additional configuration\&. If neither is specified, the behavior is determined by the value of
+\fIAUTH_TYPES\fR
+output by the
 \fBconfig\-gfarm \-T\fR
-command executed on gfmd1\&. (Note that the value
-\fIAUTH_TYPE\fR
-above is affected by the variable
-\fIgfmd1_CONFIG_GFARM_OPTIONS\fR\&.)
+command executed on gfmd1\&.
 .RE
 .PP
 \fIgfmd\fR\fI\fIn\fR\fR\fI_CLUSTER_NAME\fR
@@ -276,16 +274,15 @@ has been complete\&.
 Set this variable to "true" if gfsd on the remote host is configured in private mode\&.
 .RE
 .PP
-\fIgfsd\fR\fI\fIn\fR\fR\fI_AUTH_TYPE\fR
+\fIgfsd\fR\fI\fIn\fR\fR\fI_AUTH_TYPES\fR
 .RS 4
-Specify authentication type ("sharedsecret", "gsi" or "gsi_auth")\&. If the variable is not declared, its value is chosen from
-\fIAUTH_TYPE\fR
-value output by
+Specify authentication types ("sharedsecret", "sasl_auth", "sasl", "tls_sharedsecret", "tls_client_certificate", "kerberos_auth", "kerberos", "gsi_auth", or "gsi") as a space\-separated string (e\&.g\&., "sharedsecret gsi")\&. This is used to control whether a shared key file is copied to this gfsd host\&. If
+\fIgfmd1_CONFIG_GFARM_OPTIONS\fR
+contains either "sharedsecret" or "tls_sharedsecret", the shared key file will be copied without any additional configuration\&. If neither is specified, the behavior is determined by the value of
+\fIAUTH_TYPES\fR
+output by the
 \fBconfig\-gfarm \-T\fR
-command executed on gfmd1\&. (Note that the value
-\fIAUTH_TYPE\fR
-above is affected by the variable
-\fIgfmd1_CONFIG_GFARM_OPTIONS\fR\&.)
+command executed on gfmd1\&.
 .RE
 .PP
 \fIgfsd\fR\fI\fIn\fR\fR\fI_SSH\fR
@@ -377,14 +374,13 @@ processes the sub\-command
 without root privilege\&.
 .RE
 .PP
-\fIclient\fR\fI\fIn\fR\fR\fI_AUTH_TYPE\fR
+\fIclient\fR\fI\fIn\fR\fR\fI_AUTH_TYPES\fR
 .RS 4
-Specify authentication type ("sharedsecret", "gsi" or "gsi_auth")\&. If the variable is not declared, its value is chosen from
-\fIAUTH_TYPE\fR
-value output by
+Specify authentication types ("sharedsecret", "sasl_auth", "sasl", "tls_sharedsecret", "tls_client_certificate", "kerberos_auth", "kerberos", "gsi_auth", or "gsi") as a space\-separated string (e\&.g\&., "sharedsecret gsi")\&. This is used to control whether a shared key file is copied to this client host\&. If
+\fIgfmd1_CONFIG_GFARM_OPTIONS\fR
+contains either "sharedsecret" or "tls_sharedsecret", the shared key file will be copied without any additional configuration\&. If neither is specified, the behavior is determined by the value of
+\fIAUTH_TYPES\fR
+output by the
 \fBconfig\-gfarm \-T\fR
-command executed on gfmd1\&. (Note that the value
-\fIAUTH_TYPE\fR
-above is affected by the variable
-\fIgfmd1_CONFIG_GFARM_OPTIONS\fR\&.)
+command executed on gfmd1\&.
 .RE

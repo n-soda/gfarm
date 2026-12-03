@@ -145,7 +145,7 @@ gfm_server_put_fd(struct peer *peer, int from_client, int skip)
 		e = GFARM_ERR_OPERATION_NOT_PERMITTED;
 	else if ((e = process_verify_fd(process, peer, fd, diag))
 	    != GFARM_ERR_NO_ERROR) {
-		gflog_info(GFARM_MSG_UNFIXED,
+		gflog_info(GFARM_MSG_1005752,
 		    "%s (%s@%s) put_fd=%d request failed: %s",
 		    diag, peer_get_username(peer), peer_get_hostname(peer),
 		    (int)fd, gfarm_error_string(e));
@@ -729,7 +729,7 @@ gfm_server_fhopen(struct peer *peer, int from_client, int skip)
 	gfarm_int32_t fd;
 	gfarm_int32_t mode = 0;
 	static const char diag[] = "GFM_PROTO_FHOPEN";
-	char *msg;
+	char *msg = NULL; /* shut up warning by gcc */
 
 	e = gfm_server_get_request(peer, diag, "lli", &inum, &gen, &flag);
 	if (e != GFARM_ERR_NO_ERROR) {
@@ -3067,7 +3067,11 @@ reopen_resume(struct peer *peer, void *closure, int *suspendedp)
 
 	giant_lock();
 
-	if ((process = peer_get_process(peer)) == NULL) {
+	if ((spool_host = peer_get_host(peer)) == NULL) {
+		gflog_debug(GFARM_MSG_1002261,
+		    "%s: peer_get_host() failed", diag);
+		e = GFARM_ERR_OPERATION_NOT_PERMITTED;
+	} else if ((process = peer_get_process(peer)) == NULL) {
 		gflog_debug(GFARM_MSG_1002262,
 		    "%s: peer_get_process() failed", diag);
 		e = GFARM_ERR_OPERATION_NOT_PERMITTED;
@@ -3080,8 +3084,9 @@ reopen_resume(struct peer *peer, void *closure, int *suspendedp)
 		    (long long)inum, (long long)gen, flags);
 		e = GFARM_ERR_READ_ONLY_FILE_SYSTEM;
 	} else {
-		spool_host = peer_get_host(peer);
-		if (db_begin(diag) == GFARM_ERR_NO_ERROR)
+		/* db_begin() must not be called in read_only mode */
+		if (!gfarm_read_only_mode() &&
+		    db_begin(diag) == GFARM_ERR_NO_ERROR)
 			transaction = 1;
 		e = process_reopen_file(process, peer, spool_host, arg->fd,
 		    &inum, &gen, &mode, &flags, &to_create, diag);
@@ -3148,17 +3153,21 @@ gfm_server_reopen(struct peer *peer, int from_client, int skip,
 	giant_lock();
 	read_only = gfarm_read_only_mode();
 
+gflog_info(GFARM_MSG_UNFIXED, "reopen entry");
 	if (!from_client && (spool_host = peer_get_host(peer)) == NULL) {
 		gflog_debug(GFARM_MSG_1001935, "operation is not permitted");
+gflog_info(GFARM_MSG_1001935, "operation is not permitted");
 		e = GFARM_ERR_OPERATION_NOT_PERMITTED;
 	} else if ((process = peer_get_process(peer)) == NULL) {
 		gflog_debug(GFARM_MSG_1001937, "peer_get_process() failed");
+gflog_info(GFARM_MSG_1001937, "peer_get_process() failed");
 		e = GFARM_ERR_OPERATION_NOT_PERMITTED;
 	} else if ((e = peer_fdpair_get_current(peer, &fd)) !=
 	    GFARM_ERR_NO_ERROR) {
 		gflog_debug(GFARM_MSG_1001938,
 			"peer_fdpair_get_current() failed: %s",
 			gfarm_error_string(e));
+gflog_info(GFARM_MSG_1001938, "peer_fdpair_get_current() failed: %s", gfarm_error_string(e));
 	} else if (read_only &&
 	    process_fd_is_for_modification(
 	    process, peer, fd, &inum, &gen, &flags, diag)) {
@@ -3166,12 +3175,15 @@ gfm_server_reopen(struct peer *peer, int from_client, int skip,
 		    "flags 0x%x during read_only",
 		    diag, peer_get_username(peer), peer_get_hostname(peer),
 		    (long long)inum, (long long)gen, flags);
+gflog_info(GFARM_MSG_1005192, "%s (%s@%s) for inode %llu:%llu" "flags 0x%x during read_only", diag, peer_get_username(peer), peer_get_hostname(peer), (long long)inum, (long long)gen, flags);
 		e = GFARM_ERR_READ_ONLY_FILE_SYSTEM;
 	} else {
+gflog_info(GFARM_MSG_UNFIXED, "%s: pid %lld, fd %d, from_client %d, ", diag, (long long)process_get_pid(process), fd, from_client);
 		if (!read_only && db_begin(diag) == GFARM_ERR_NO_ERROR)
 			transaction = 1;
 		e = process_reopen_file(process, peer, spool_host, fd,
 		    &inum, &gen, &mode, &flags, &to_create, diag);
+gflog_info(GFARM_MSG_1005192, "%s (%s@%s) for inode %llu:%llu" "flags 0x%x: reopen: %s", diag, peer_get_username(peer), peer_get_hostname(peer), (long long)inum, (long long)gen, flags, gfarm_error_string(e));
 		if (transaction)
 			db_end(diag);
 		if (e == GFARM_ERR_RESOURCE_TEMPORARILY_UNAVAILABLE) {
@@ -3438,6 +3450,7 @@ gfm_server_close_write_common(const char *diag,
 		e = process_close_file_write(process, peer, fd, close_mode,
 		    size, atime, mtime,
 		    flagsp, inump, old_genp, new_genp, trace_logp, diag);
+gflog_info(GFARM_MSG_UNFIXED, "process_close_file_write pid=%lld fd=%d: %s", (long long)process_get_pid(process), fd, gfarm_error_string(e));
 		if (transaction)
 			db_end(diag);
 
@@ -3982,10 +3995,20 @@ generation_updated_common(struct peer *peer, int from_client,
 	struct host *spool_host;
 	struct process *process;
 	struct inode *inode;
+	int transaction = 0;
 
 	giant_lock();
 
 	/* callees of process_new_generation_done() handle read_only */
+
+	/*
+	 * process_new_generation_done() updates the database several times.
+	 * do them in one transaction, otherwise each of them is synchronized
+	 * to the journal file and the synchronous slaves
+	 * while holding giant_lock.
+	 */
+	if (!gfarm_read_only_mode() && db_begin(diag) == GFARM_ERR_NO_ERROR)
+		transaction = 1;
 
 	if (from_client) { /* from gfsd only */
 		gflog_debug(GFARM_MSG_1002266, "%s: from client", diag);
@@ -4025,6 +4048,10 @@ generation_updated_common(struct peer *peer, int from_client,
 		    host_name(spool_host), fd,
 		    gfarm_error_string(result));
 	}
+
+	if (transaction)
+		db_end(diag);
+
 	return (e);
 }
 
@@ -4108,13 +4135,11 @@ generation_updated_by_cookie_common(struct peer *peer, int from_client,
 		    peer_get_pending_new_generation_by_cookie(peer, cookie);
 
 		if (inode == NULL) {
+			/* `inode' is NULL, it must not be referred here */
 			gflog_info(GFARM_MSG_1005198, "%s (%s@%s) "
-			    "cookie %llu for inode %llu:%llu during read_only:"
-			    " obsolete cookie",
+			    "cookie %llu during read_only: obsolete cookie",
 			    diag,
 			    peer_get_username(peer), peer_get_hostname(peer),
-			    (long long)inode_get_number(inode),
-			    (long long)inode_get_gen(inode),
 			    (long long)cookie);
 			e = GFARM_ERR_BAD_COOKIE;
 		} else {
