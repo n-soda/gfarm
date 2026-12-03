@@ -558,6 +558,43 @@ gfarm_id_adjust_next(struct gfarm_id_table *idtab)
 
 /* bool */
 static int
+gfarm_id_table_make_data_room_force(struct gfarm_id_table *idtab)
+{
+	struct gfarm_id_data_chunk *data;
+	char *p;
+	int i;
+
+	data = malloc(ALIGN_CEIL(sizeof(struct gfarm_id_data_chunk)) +
+	    idtab->idx_realloc_delta * idtab->entry_size);
+	if (data == NULL) {
+		gflog_error(GFARM_MSG_1002408,
+		    "gfarm_id_table_make_data_room: no memory for %d * %d",
+		    idtab->idx_realloc_delta, (int)idtab->entry_size);
+		return (0);
+	}
+
+	/* link to idtab->chunks */
+	data->next = idtab->chunks;
+	idtab->chunks = data;
+
+	/* link to idtab->free_data */
+	p = (char *)data +
+	    ALIGN_CEIL(sizeof(struct gfarm_id_data_chunk));
+	for (i = 1; i < idtab->idx_realloc_delta; i++) {
+		((struct gfarm_id_free_data *)p)->next =
+		    (struct gfarm_id_free_data *)(p +
+		    idtab->entry_size);
+		p += idtab->entry_size;
+	}
+	((struct gfarm_id_free_data *)p)->next = idtab->free_data;
+	idtab->free_data = (struct gfarm_id_free_data *)((char *)data +
+	    ALIGN_CEIL(sizeof(struct gfarm_id_data_chunk)));
+
+	return (1);
+}
+
+/* bool */
+static int
 gfarm_id_table_make_room_force(struct gfarm_id_table *idtab)
 {
 	struct gfarm_id_index *newidx;
@@ -691,8 +728,10 @@ gfarm_id_enter(struct gfarm_id_table *idtab, gfarm_int32_t target_id)
 				    (int)target_id);
 				return (NULL);
 			}
+			if (idtab->free_data == NULL &&
+			    !gfarm_id_table_make_data_room_force(idtab))
+				return (NULL); /* no memory */
 			--idtab->head_free;
-			assert(idtab->free_data != NULL);
 			entry->data = idtab->free_data;
 			idtab->free_data = idtab->free_data->next;
 			return (entry->data);
@@ -768,8 +807,10 @@ gfarm_id_enter(struct gfarm_id_table *idtab, gfarm_int32_t target_id)
 				    (int)target_id);
 				return (NULL);
 			}
+			if (idtab->free_data == NULL &&
+			    !gfarm_id_table_make_data_room_force(idtab))
+				return (NULL); /* no memory */
 			--idtab->tail_free;
-			assert(idtab->free_data != NULL);
 			entry->data = idtab->free_data;
 			idtab->free_data = idtab->free_data->next;
 			return (entry->data);
@@ -910,6 +951,13 @@ gfarm_id_free(struct gfarm_id_table *idtab, gfarm_int32_t id)
 }
 
 #ifdef TEST
+
+void each(void *cloure, struct gfarm_id_table *idtab,
+	gfarm_int32_t id, void *data)
+{
+	printf("%d: %d\n", id, *(int *)data);
+}
+
 void
 free_test(void *closure, gfarm_int32_t id, void *p)
 {
@@ -966,6 +1014,8 @@ main()
 		} else if (strcmp(command, "dump") == 0 ||
 		    strcmp(command, "d") == 0) {
 			gfarm_id_table_debug_dump(id_table);
+		} else if (strcmp(command, "foreach") == 0) {
+			gfarm_id_table_foreach(id_table, NULL, each);
 		} else if (strcmp(command, "alloc") == 0 ||
 		    strcmp(command, "a") == 0) {
 			if ((p = gfarm_id_alloc(id_table, &n)) == NULL)
