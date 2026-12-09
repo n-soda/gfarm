@@ -3067,11 +3067,7 @@ reopen_resume(struct peer *peer, void *closure, int *suspendedp)
 
 	giant_lock();
 
-	if ((spool_host = peer_get_host(peer)) == NULL) {
-		gflog_debug(GFARM_MSG_1002261,
-		    "%s: peer_get_host() failed", diag);
-		e = GFARM_ERR_OPERATION_NOT_PERMITTED;
-	} else if ((process = peer_get_process(peer)) == NULL) {
+	if ((process = peer_get_process(peer)) == NULL) {
 		gflog_debug(GFARM_MSG_1002262,
 		    "%s: peer_get_process() failed", diag);
 		e = GFARM_ERR_OPERATION_NOT_PERMITTED;
@@ -3084,6 +3080,7 @@ reopen_resume(struct peer *peer, void *closure, int *suspendedp)
 		    (long long)inum, (long long)gen, flags);
 		e = GFARM_ERR_READ_ONLY_FILE_SYSTEM;
 	} else {
+		spool_host = peer_get_host(peer); /* may be NULL */
 		/* db_begin() must not be called in read_only mode */
 		if (!gfarm_read_only_mode() &&
 		    db_begin(diag) == GFARM_ERR_NO_ERROR)
